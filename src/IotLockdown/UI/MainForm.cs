@@ -1,0 +1,366 @@
+using IotLockdown.Core;
+using IotLockdown.Model;
+
+namespace IotLockdown.UI;
+
+internal sealed class MainForm : Form
+{
+    private readonly Config _cfg;
+    private string _appliedJson;
+    private NetState _net = NetworkInfo.Read();
+    private bool _filling;
+    private BlockedForm? _blocked;
+
+    private readonly Label _status = new() { AutoSize = true, Margin = new Padding(6, 8, 18, 3), Font = new Font(SystemFonts.MessageBoxFont!.FontFamily, 12, FontStyle.Bold) };
+    private readonly Button _apply, _rollback, _edit, _remove;
+    private readonly ListView _list = new()
+    {
+        Dock = DockStyle.Fill,
+        View = View.Details,
+        CheckBoxes = true,
+        FullRowSelect = true,
+        MultiSelect = false,
+        HideSelection = false,
+    };
+    private readonly ToolStripStatusLabel _hint = new();
+
+    public MainForm(Config cfg)
+    {
+        _cfg = cfg;
+        _appliedJson = cfg.ToJson();
+
+        Text = Ui.AppName;
+        ClientSize = new Size(940, 520);
+        MinimumSize = new Size(720, 360);
+        StartPosition = FormStartPosition.CenterScreen;
+
+        _apply = Ui.Btn("Zastosuj zmiany", OnApply);
+        _rollback = Ui.Btn("Wycofaj blokadę", OnRollback);
+        _edit = Ui.Btn("Edytuj", OnEdit);
+        _remove = Ui.Btn("Usuń", OnRemove);
+
+        var top = Ui.Row(_status, _apply, _rollback, Ui.Btn("Ustawienia", OnSettings));
+        top.Dock = DockStyle.Top;
+        top.Padding = new Padding(6);
+        var bottom = Ui.Row(Ui.Btn("Dodaj program", OnAddProgram), Ui.Btn("Dodaj adres", OnAddAddress), _edit, _remove,
+            Ui.Btn("Pokaż zablokowane połączenia", OnShowBlocked));
+        bottom.Dock = DockStyle.Bottom;
+        bottom.Padding = new Padding(6);
+        var statusBar = new StatusStrip();
+        statusBar.Items.Add(_hint);
+
+        foreach (var (title, width) in new[] { ("Typ", 90), ("Nazwa", 170), ("Cel", 350), ("Zasięg", 300) })
+            _list.Columns.Add(title, width);
+        _list.ItemCheck += OnItemCheck;
+        _list.SelectedIndexChanged += (_, _) => UpdateState();
+        _list.DoubleClick += OnEdit;
+
+        Controls.Add(_list);
+        Controls.Add(top);
+        Controls.Add(bottom);
+        Controls.Add(statusBar);
+
+        FormClosing += OnClosing;
+        RefreshList();
+    }
+
+    private bool Dirty => _cfg.ToJson() != _appliedJson;
+
+    private object? SelectedRule => _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Tag : null;
+
+    // ---------- lista ----------
+
+    private void RefreshList()
+    {
+        var selected = SelectedRule;
+        _filling = true;
+        _list.BeginUpdate();
+        _list.Items.Clear();
+
+        if (_net.DnsServers.Count > 0) AddSystemRow("DNS", string.Join(", ", _net.DnsServers) + "  UDP/TCP 53", "wykryty automatycznie");
+        else AddSystemRow("DNS", "nie wykryto serwera DNS - nazwy nie będą rozwiązywane", "brak reguły").ForeColor = Color.Firebrick;
+        if (_net.Dhcp) AddSystemRow("DHCP", "UDP 67/68", "karta pobiera adres automatycznie");
+        AddSystemRow("ICMP", "komunikat o fragmentacji (wymagany przy LTE)", "tylko przychodzący");
+        if (_cfg.Settings.AllowNtp) AddSystemRow("Synchronizacja czasu", "UDP 123", "z Ustawień");
+        if (_cfg.Settings.AllowPing) AddSystemRow("Ping", "ICMP echo", "wychodzący + odpowiedź w LAN");
+
+        foreach (var p in _cfg.Programs)
+        {
+            var scope = p.Scope switch
+            {
+                RuleScope.Internet => "Internet i LAN",
+                RuleScope.Lan => "Tylko LAN",
+                _ => $"Tylko {p.Addresses}",
+            };
+            if (p.Scope != RuleScope.Internet && p.Ports.Length > 0) scope += $", {Ui.ProtoName(p.Protocol)} {p.Ports}";
+            else if (p.Scope != RuleScope.Internet && p.Protocol != RuleProto.Both) scope += $", {Ui.ProtoName(p.Protocol)}";
+            if (p.Inbound) scope += ", + przychodzące";
+            var item = AddRow("Program", p.Name, p.Path, scope, p, p.Enabled);
+            if (!File.Exists(p.Path))
+            {
+                item.ForeColor = Color.Firebrick;
+                item.SubItems[2].Text = p.Path + "  (plik nie istnieje)";
+            }
+        }
+
+        foreach (var a in _cfg.Addresses)
+        {
+            var scope = a.Ports.Length > 0 ? $"{Ui.ProtoName(a.Protocol)} {a.Ports}"
+                : a.Protocol == RuleProto.Both ? "wszystkie porty" : $"{Ui.ProtoName(a.Protocol)}, wszystkie porty";
+            AddRow("Adres", a.Name, a.Address, scope + (a.Inbound ? ", + przychodzące" : ""), a, a.Enabled);
+        }
+
+        foreach (ListViewItem item in _list.Items)
+            if (item.Tag != null && ReferenceEquals(item.Tag, selected)) item.Selected = true;
+        _list.EndUpdate();
+        _filling = false;
+        UpdateState();
+    }
+
+    private ListViewItem AddSystemRow(string name, string target, string scope)
+    {
+        var item = AddRow("System", name, target, scope, null, true);
+        item.ForeColor = SystemColors.GrayText;
+        return item;
+    }
+
+    private ListViewItem AddRow(string type, string name, string target, string scope, object? tag, bool isChecked)
+    {
+        var item = new ListViewItem(new[] { type, name, target, scope }) { Tag = tag, Checked = isChecked };
+        _list.Items.Add(item);
+        return item;
+    }
+
+    private void OnItemCheck(object? sender, ItemCheckEventArgs e)
+    {
+        if (_filling) return;
+        switch (_list.Items[e.Index].Tag)
+        {
+            case ProgramRule p: p.Enabled = e.NewValue == CheckState.Checked; break;
+            case AddressRule a: a.Enabled = e.NewValue == CheckState.Checked; break;
+            default: e.NewValue = CheckState.Checked; break; // wiersze systemowe zmienia się w Ustawieniach
+        }
+        BeginInvoke(UpdateState);
+    }
+
+    private void UpdateState()
+    {
+        var locked = LockdownEngine.IsLocked;
+        _status.Text = locked ? "Blokada: WŁĄCZONA" : "Blokada: WYŁĄCZONA";
+        _status.ForeColor = locked ? Color.ForestGreen : Color.Firebrick;
+        _apply.Text = locked ? "Zastosuj zmiany" : "Włącz blokadę";
+        _apply.Enabled = !locked || Dirty;
+        _rollback.Enabled = locked;
+        _edit.Enabled = _remove.Enabled = SelectedRule != null;
+
+        var programs = _cfg.Programs.Count(p => p.Enabled);
+        var addresses = _cfg.Addresses.Count(a => a.Enabled);
+        _hint.Text = $"Dozwolone programy: {programs}, adresy: {addresses}." +
+                     (Dirty ? (locked ? "  Są niezastosowane zmiany." : "  Lista nie jest zapisana.") : "") +
+                     (locked ? $"  Strażnik sprawdza blokadę co {GuardTask.GuardMinutes} min." : "");
+    }
+
+    // ---------- edycja listy ----------
+
+    private void OnAddProgram(object? sender, EventArgs e)
+    {
+        using var dialog = new ProgramRuleDialog(null, "Dodaj program");
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        _cfg.Programs.AddRange(dialog.Results);
+        RefreshList();
+    }
+
+    private void OnAddAddress(object? sender, EventArgs e)
+    {
+        using var dialog = new AddressRuleDialog(null, "Dodaj adres");
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result == null) return;
+        _cfg.Addresses.Add(dialog.Result);
+        RefreshList();
+    }
+
+    private void OnEdit(object? sender, EventArgs e)
+    {
+        switch (SelectedRule)
+        {
+            case ProgramRule p:
+            {
+                using var dialog = new ProgramRuleDialog(p.Clone(), "Edytuj program");
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var index = _cfg.Programs.IndexOf(p);
+                _cfg.Programs.RemoveAt(index);
+                _cfg.Programs.InsertRange(index, dialog.Results);
+                break;
+            }
+            case AddressRule a:
+            {
+                using var dialog = new AddressRuleDialog(a.Clone(), "Edytuj adres");
+                if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result == null) return;
+                _cfg.Addresses[_cfg.Addresses.IndexOf(a)] = dialog.Result;
+                break;
+            }
+            default: return;
+        }
+        RefreshList();
+    }
+
+    private void OnRemove(object? sender, EventArgs e)
+    {
+        switch (SelectedRule)
+        {
+            case ProgramRule p: _cfg.Programs.Remove(p); break;
+            case AddressRule a: _cfg.Addresses.Remove(a); break;
+            default: return;
+        }
+        RefreshList();
+    }
+
+    private void OnSettings(object? sender, EventArgs e)
+    {
+        using var dialog = new SettingsDialog(_cfg.Settings);
+        var hashBefore = _cfg.Settings.PasswordHash;
+        dialog.ShowDialog(this);
+        // Hasło zapisało się od razu na dysk - nie może liczyć się jako niezastosowana zmiana
+        if (_cfg.Settings.PasswordHash != hashBefore)
+        {
+            var applied = Config.FromJson(_appliedJson);
+            applied.Settings.PasswordHash = _cfg.Settings.PasswordHash;
+            _appliedJson = applied.ToJson();
+        }
+        RefreshList();
+    }
+
+    private void OnShowBlocked(object? sender, EventArgs e)
+    {
+        if (_blocked is { IsDisposed: false }) { _blocked.Activate(); return; }
+        _blocked = new BlockedForm(
+            p => { _cfg.Programs.Add(p); RefreshList(); },
+            a => { _cfg.Addresses.Add(a); RefreshList(); });
+        _blocked.Show(this);
+    }
+
+    // ---------- blokada ----------
+
+    private async void OnApply(object? sender, EventArgs e)
+    {
+        var missing = _cfg.Programs.Where(p => p.Enabled && !File.Exists(p.Path)).Select(p => p.Path).ToList();
+        if (missing.Count > 0)
+        {
+            Ui.Error(this, "Te pliki nie istnieją - popraw ścieżki albo odznacz wpisy:\n\n" + string.Join("\n", missing));
+            return;
+        }
+        _net = NetworkInfo.Read();
+        if (_net.DnsServers.Count == 0 && !Ui.Ask(this,
+                "Nie wykryto serwera DNS na aktywnej karcie sieciowej. Programy nie będą mogły rozwiązywać nazw " +
+                "(np. serwerów RustDesk).\n\nKontynuować mimo to?")) return;
+        if (!_cfg.Programs.Any(p => p.Enabled && p.Scope == RuleScope.Internet) && !Ui.Ask(this,
+                "Na liście nie ma żadnego programu z dostępem do internetu. Po włączeniu blokady zdalny dostęp " +
+                "do tego komputera nie będzie możliwy.\n\nKontynuować?")) return;
+
+        var log = new List<string>();
+        var engine = new LockdownEngine(log.Add);
+        var cfg = Config.FromJson(_cfg.ToJson());
+        SetBusy(true);
+        try
+        {
+            try
+            {
+                await Task.Run(() => engine.Apply(cfg, withPending: true));
+            }
+            catch (Exception ex)
+            {
+                var reverted = "Poprzedni stan został przywrócony.";
+                try { await Task.Run(engine.RevertPending); }
+                catch (Exception revertEx) { reverted = $"Przywracanie poprzedniego stanu nie powiodło się: {revertEx.Message}"; }
+                Ui.Error(this, $"Nie udało się zastosować blokady:\n{ex.Message}\n\n{reverted}");
+                return;
+            }
+
+            DialogResult answer;
+            using (var dialog = new ConfirmCountdownDialog(_net.DnsServers.Count > 0))
+                answer = dialog.ShowDialog(this);
+
+            if (answer == DialogResult.OK)
+            {
+                await Task.Run(engine.Confirm);
+            }
+            else
+            {
+                var errors = await Task.Run(engine.RevertPending);
+                if (errors > 0) Ui.Error(this, "Powrót zakończył się błędami:\n\n" + string.Join("\n", log.TakeLast(15)));
+                else Ui.Info(this, "Zmiany nie zostały potwierdzone - przywrócono poprzedni stan.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Ui.Error(this, ex.Message);
+        }
+        finally
+        {
+            ReloadBaseline();
+            SetBusy(false);
+        }
+    }
+
+    private async void OnRollback(object? sender, EventArgs e)
+    {
+        if (!Ui.Ask(this, "Wycofać blokadę i przywrócić stan zapory, zasad Windows Update, usług i IPv6 " +
+                          "sprzed pierwszego włączenia?\n\nLista dozwolonych programów zostanie zachowana.")) return;
+        var log = new List<string>();
+        var engine = new LockdownEngine(log.Add);
+        SetBusy(true);
+        try
+        {
+            var errors = await Task.Run(engine.Rollback);
+            if (errors == 0) Ui.Info(this, "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
+            else Ui.Error(this, $"Wycofanie zakończyło się błędami ({errors}). Kopie stanu zostały zachowane - spróbuj ponownie.\n\n" +
+                                string.Join("\n", log.TakeLast(15)));
+        }
+        catch (Exception ex)
+        {
+            Ui.Error(this, ex.Message);
+        }
+        finally
+        {
+            ReloadBaseline();
+            SetBusy(false);
+        }
+    }
+
+    /// <summary>Po każdej operacji punktem odniesienia jest to, co faktycznie leży na dysku.</summary>
+    private void ReloadBaseline()
+    {
+        try { _appliedJson = Config.Load(Paths.ConfigFile).ToJson(); }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { }
+    }
+
+    private void SetBusy(bool busy)
+    {
+        Enabled = !busy;
+        UseWaitCursor = busy;
+        if (!busy) RefreshList();
+    }
+
+    private void OnClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (!Dirty) return;
+        if (LockdownEngine.IsLocked)
+        {
+            e.Cancel = !Ui.Ask(this, "Są niezastosowane zmiany - zostaną utracone. Zamknąć program?");
+            return;
+        }
+        var answer = MessageBox.Show(this, "Zapisać listę dozwolonych na później?", Ui.AppName,
+            MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        if (answer == DialogResult.Cancel) { e.Cancel = true; return; }
+        if (answer != DialogResult.Yes) return;
+        try
+        {
+            Directory.CreateDirectory(Paths.InstallDir);
+            _cfg.Save(Paths.ConfigFile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Ui.Error(this, $"Nie udało się zapisać listy: {ex.Message}");
+            e.Cancel = true;
+        }
+    }
+}
