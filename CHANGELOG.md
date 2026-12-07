@@ -9,4 +9,5 @@
 - Błąd na początku włączania nie zostawia fałszywego statusu „Blokada: WŁĄCZONA”.
 - Ponowne „Zastosuj” w trakcie oczekiwania nie nadpisuje ostatniej potwierdzonej konfiguracji.
 - Brak karty sieciowej nie blokuje wycofania (ostrzeżenie w logu).
-- Wycofanie przywraca oryginalny typ wartości `LogFilePath` w profilach zapory.
+- Wycofanie próbuje przywrócić oryginalny typ wartości `LogFilePath` w profilach zapory
+  (jeszcze niepotwierdzone testem na czystym systemie).
