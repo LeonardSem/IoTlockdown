@@ -203,31 +203,53 @@ public static class SystemState
         }
     }
 
+    /// <summary>Wyłącza IPv6 tam, gdzie jest włączone (także na nowych kartach).</summary>
     public static void DisableIPv6(Action<string> log)
     {
         var (code, output) = Native.PowerShell(
             "Get-NetAdapterBinding -ComponentID ms_tcpip6 | Where-Object Enabled | " +
-            "ForEach-Object { Disable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 }");
-        log(code == 0 ? "IPv6 wyłączone" : $"Ostrzeżenie: nie udało się wyłączyć IPv6: {output.Trim()}");
+            "ForEach-Object { Disable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6; $_.Name }");
+        if (code != 0)
+        {
+            log($"Ostrzeżenie: nie udało się wyłączyć IPv6: {output.Trim()}");
+            return;
+        }
+        var names = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (names.Length > 0) log($"IPv6 wyłączone: {string.Join(", ", names)}");
     }
 
+    public sealed record PolicyValue(string Key, string Name, object Value);
+
+    private const string Policies = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\";
+    private const string Wu = Policies + @"Windows\WindowsUpdate";
+
     /// <summary>Zasady Windows Update - te same wartości co w lockdown.ps1 (odpowiedniki gpedit.msc).</summary>
+    public static readonly PolicyValue[] UpdatePolicies =
+    {
+        new(Wu, "DoNotConnectToWindowsUpdateInternetLocations", 1),
+        new(Wu, "SetDisableUXWUAccess", 1),
+        new(Wu, "ExcludeWUDriversInQualityUpdate", 1),
+        new(Wu, "WUServer", "http://127.0.0.1"),
+        new(Wu, "WUStatusServer", "http://127.0.0.1"),
+        new(Wu + @"\AU", "NoAutoUpdate", 1),
+        new(Wu + @"\AU", "UseWUServer", 1),
+        new(Wu + @"\AU", "NoAutoRebootWithLoggedOnUsers", 1),
+        new(Policies + @"Windows\DeliveryOptimization", "DODownloadMode", 99),
+        new(Policies + "WindowsStore", "AutoDownload", 2),
+    };
+
+    /// <summary>Ustawia brakujące lub zmienione zasady; loguje tylko faktyczne zmiany.</summary>
     public static void BlockWindowsUpdate(Action<string> log)
     {
-        const string wu = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
-        Registry.SetValue(wu, "DoNotConnectToWindowsUpdateInternetLocations", 1, RegistryValueKind.DWord);
-        Registry.SetValue(wu, "SetDisableUXWUAccess", 1, RegistryValueKind.DWord);
-        Registry.SetValue(wu, "ExcludeWUDriversInQualityUpdate", 1, RegistryValueKind.DWord);
-        Registry.SetValue(wu, "WUServer", "http://127.0.0.1", RegistryValueKind.String);
-        Registry.SetValue(wu, "WUStatusServer", "http://127.0.0.1", RegistryValueKind.String);
-        Registry.SetValue(wu + @"\AU", "NoAutoUpdate", 1, RegistryValueKind.DWord);
-        Registry.SetValue(wu + @"\AU", "UseWUServer", 1, RegistryValueKind.DWord);
-        Registry.SetValue(wu + @"\AU", "NoAutoRebootWithLoggedOnUsers", 1, RegistryValueKind.DWord);
-        Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
-            "DODownloadMode", 99, RegistryValueKind.DWord);
-        Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\WindowsStore",
-            "AutoDownload", 2, RegistryValueKind.DWord);
-        log("Zasady Windows Update ustawione");
+        var changed = 0;
+        foreach (var p in UpdatePolicies)
+        {
+            if (p.Value.Equals(Registry.GetValue(p.Key, p.Name, null))) continue;
+            Registry.SetValue(p.Key, p.Name, p.Value,
+                p.Value is int ? RegistryValueKind.DWord : RegistryValueKind.String);
+            changed++;
+        }
+        if (changed > 0) log($"Zasady Windows Update ustawione (zmienione wartości: {changed})");
     }
 
     /// <summary>Zatrzymuje i wyłącza usługi aktualizacji. Usługi chronione przez system są pomijane.</summary>
@@ -237,11 +259,12 @@ public static class SystemState
         {
             try
             {
-                using var k = Registry.LocalMachine.OpenSubKey(ServiceKey(s), true);
+                using var k = Registry.LocalMachine.OpenSubKey(ServiceKey(s));
                 if (k == null) continue;
                 if (k.GetValue("Start") is not int start || start != 4)
                 {
-                    k.SetValue("Start", 4, RegistryValueKind.DWord);
+                    using var writable = Registry.LocalMachine.OpenSubKey(ServiceKey(s), true)!;
+                    writable.SetValue("Start", 4, RegistryValueKind.DWord);
                     log?.Invoke($"Usługa {s}: wyłączona");
                 }
             }

@@ -2,6 +2,14 @@
 
 ## 1.1.0 (w przygotowaniu)
 
+### Dodane
+- Ostrzeżenie w oknie i logu, gdy zasady grupy lub zapora innej firmy osłabiają blokadę.
+
+### Zmienione
+- Strażnik przywraca także zasady Windows Update w rejestrze, wyłączone IPv6 i usługę `WaaSMedicSvc`.
+- Błąd jednego kroku strażnika nie zatrzymuje pozostałych.
+- Konfiguracja jest zapisywana atomowo; uszkodzoną zastępuje ostatnia dobra kopia.
+
 ### Naprawione
 - Czas na potwierdzenie zmian liczy się od zakończenia ich stosowania, a nie od początku.
 - Nie można już „potwierdzić” zmian, które zostały cofnięte.

@@ -29,11 +29,16 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         Config cfg;
-        try { cfg = Config.Load(Paths.ConfigFile); }
+        try
+        {
+            cfg = Config.Load(Paths.ConfigFile);
+        }
         catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException)
         {
-            Ui.Error(null, $"Nie można odczytać konfiguracji {Paths.ConfigFile}:\n{ex.Message}\n\nProgram startuje z pustą listą.");
-            cfg = new Config();
+            var backup = Config.LoadWithFallback(Paths.LastGoodConfigFile, Paths.PrevConfigFile, out _);
+            Ui.Error(null, $"Nie można odczytać konfiguracji {Paths.ConfigFile}:\n{ex.Message}\n\n" +
+                           (backup != null ? "Wczytano ostatnią dobrą kopię listy." : "Program startuje z pustą listą."));
+            cfg = backup ?? new Config();
         }
 
         if (cfg.Settings.PasswordHash != null && !AskPassword(cfg.Settings.PasswordHash)) return 1;

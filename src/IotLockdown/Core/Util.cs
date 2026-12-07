@@ -21,6 +21,8 @@ public static class Paths
     public static string LogFile => Path.Combine(InstallDir, "iot-lockdown.log");
     public static string InstalledExe => Path.Combine(InstallDir, "IotLockdown.exe");
     public static string ModeFile => Path.Combine(InstallDir, "mode.txt");
+    public static string LastGoodConfigFile => Path.Combine(InstallDir, "config.lastgood.json");
+    public static string WarningsFile => Path.Combine(InstallDir, "warnings.txt");
 }
 
 public static class Files

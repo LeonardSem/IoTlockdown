@@ -20,7 +20,6 @@ public sealed class LockdownEngine
     /// <summary>Termin zabezpieczający na czas samego stosowania - działa, gdy program padnie w połowie.</summary>
     private const int ApplyGuardSeconds = 600;
     private const string RollingBackMark = "RollingBack";
-    private static readonly string[] GuardServices = { "wuauserv", "UsoSvc", "DoSvc" };
 
     private readonly Action<string> _log;
 
@@ -56,6 +55,7 @@ public sealed class LockdownEngine
         File.Delete(Paths.PendingFile);
         File.Delete(Paths.PrevConfigFile);
         GuardTask.Delete(GuardTask.RevertName);
+        RememberGoodConfig();
         _log("Zmiany potwierdzone");
         return true;
     });
@@ -82,17 +82,71 @@ public sealed class LockdownEngine
             return 0;
         }
         if (IsRollingBack) return RollbackCore();
-        if (!File.Exists(Paths.ConfigFile)) return 0;
         if (IsPending)
         {
             // Zadanie powrotu powinno zadziałać samo; strażnik przejmuje to dopiero, gdy zawiodło
             if (DateTime.Now < ReadPending().Deadline.AddMinutes(2)) return 0;
             return RevertPendingCore();
         }
-        Enforce(Config.Load(Paths.ConfigFile), full: false);
-        SystemState.DisableUpdateServices(GuardServices);
+        GuardLocked();
         return 0;
     });
+
+    /// <summary>Każdy krok osobno: błąd jednego nie może zostawić pozostałych bez ochrony.</summary>
+    private void GuardLocked()
+    {
+        Config? cfg = null;
+        Step("konfiguracja", () => cfg = LoadForGuard());
+        Enforce(cfg, full: false, tolerant: true);
+        Step("zasady Windows Update", () => SystemState.BlockWindowsUpdate(_log));
+        Step("usługi aktualizacji", () => SystemState.DisableUpdateServices(SystemState.WuServices, _log));
+        Step("IPv6", () => SystemState.DisableIPv6(_log));
+        Step("zasady grupy i inne zapory", CheckExternal);
+    }
+
+    private void Step(string name, Action action)
+    {
+        try { action(); }
+        catch (Exception ex) { _log($"BŁĄD strażnika ({name}): {ex.Message}"); }
+    }
+
+    /// <summary>Uszkodzony config.json jest zastępowany ostatnią dobrą kopią. null = brak obu.</summary>
+    private Config? LoadForGuard()
+    {
+        var cfg = Config.LoadWithFallback(Paths.ConfigFile, Paths.LastGoodConfigFile, out var usedFallback);
+        if (cfg == null)
+        {
+            _log("BŁĄD: brak czytelnej konfiguracji - własne reguły zostają bez zmian, reszta blokady jest pilnowana");
+            return null;
+        }
+        if (usedFallback)
+        {
+            _log("Konfiguracja uszkodzona lub brak pliku - przywrócono ostatnią dobrą kopię");
+            cfg.Save(Paths.ConfigFile);
+        }
+        else RememberGoodConfig();
+        return cfg;
+    }
+
+    private static void RememberGoodConfig()
+    {
+        if (!File.Exists(Paths.ConfigFile)) return;
+        var json = File.ReadAllText(Paths.ConfigFile);
+        if (!File.Exists(Paths.LastGoodConfigFile) || File.ReadAllText(Paths.LastGoodConfigFile) != json)
+            Files.WriteAtomic(Paths.LastGoodConfigFile, json);
+    }
+
+    /// <summary>Ostrzeżenia o tym, czego program nie może zmienić. Do logu trafiają tylko nowe.</summary>
+    private void CheckExternal()
+    {
+        var warnings = ExternalPolicy.Check();
+        var text = string.Join(Environment.NewLine, warnings);
+        var before = File.Exists(Paths.WarningsFile) ? File.ReadAllText(Paths.WarningsFile) : "";
+        if (text == before) return;
+        foreach (var warning in warnings) _log($"Ostrzeżenie: {warning}");
+        if (warnings.Count == 0) _log("Wcześniejsze ostrzeżenia o zasadach i zaporach ustąpiły");
+        Files.WriteAtomic(Paths.WarningsFile, text);
+    }
 
     /// <summary>Zapisuje samo hasło, bez stosowania pozostałych (być może niezatwierdzonych) zmian.</summary>
     public static void SavePasswordHash(string? hash)
@@ -148,6 +202,7 @@ public sealed class LockdownEngine
         SystemState.DisableUpdateServices(SystemState.WuServices, _log);
         SystemState.DisableIPv6(_log);
         GuardTask.CreateGuard();
+        Step("zasady grupy i inne zapory", CheckExternal);
         // Czas na potwierdzenie liczy się od zakończenia stosowania, nie od jego początku
         if (withPending) SchedulePending(hasPrevious, RevertTaskSeconds);
         _log("Blokada zastosowana");
@@ -161,22 +216,37 @@ public sealed class LockdownEngine
         GuardTask.CreateRevert(deadline);
     }
 
-    private void Enforce(Config cfg, bool full)
+    /// <param name="cfg">null = nie ruszać własnych reguł (brak czytelnej konfiguracji).</param>
+    /// <param name="tolerant">
+    /// false (stosowanie z okna): pierwszy błąd przerywa, żeby wrócić do poprzedniego stanu.
+    /// true (strażnik): błąd jest zapisywany, a kolejne kroki wykonują się mimo to.
+    /// </param>
+    private void Enforce(Config? cfg, bool full, bool tolerant = false)
     {
-        var snapshot = LoadSnapshot();
-        var net = NetworkInfo.Read();
-        // Tuż po starcie systemu sieć bywa jeszcze nieaktywna - nie usuwamy wtedy reguł DNS/DHCP
-        if (net.DnsServers.Count == 0 && snapshot.DnsServers.Count > 0)
-            net = new NetState(snapshot.DnsServers, snapshot.Dhcp);
-        snapshot.DnsServers = net.DnsServers.ToList();
-        snapshot.Dhcp = net.Dhcp;
+        void Run(string name, Action action)
+        {
+            if (tolerant) Step(name, action);
+            else action();
+        }
 
-        var firewall = new FirewallService();
+        var changed = 0;
+        var disabled = 0;
         // Najpierw własne reguły, dopiero potem blokada - sesja zdalna nie zostaje bez reguły
-        var changed = firewall.Sync(RuleBuilder.Build(cfg, net), snapshot, _log);
-        File.WriteAllText(Paths.SnapshotFile, JsonSerializer.Serialize(snapshot));
-        FirewallService.SetProfiles(full);
-        var disabled = firewall.DisableForeign();
+        if (cfg != null)
+            Run("reguły zapory", () =>
+            {
+                var snapshot = LoadSnapshot();
+                var net = NetworkInfo.Read();
+                // Tuż po starcie systemu sieć bywa jeszcze nieaktywna - nie usuwamy wtedy reguł DNS/DHCP
+                if (net.DnsServers.Count == 0 && snapshot.DnsServers.Count > 0)
+                    net = new NetState(snapshot.DnsServers, snapshot.Dhcp);
+                snapshot.DnsServers = net.DnsServers.ToList();
+                snapshot.Dhcp = net.Dhcp;
+                changed = new FirewallService().Sync(RuleBuilder.Build(cfg, net), snapshot, _log, tolerant);
+                Files.WriteAtomic(Paths.SnapshotFile, JsonSerializer.Serialize(snapshot));
+            });
+        Run("profile zapory", () => FirewallService.SetProfiles(full));
+        Run("obce reguły", () => disabled = new FirewallService().DisableForeign());
         if (full || changed > 0 || disabled > 0)
             _log($"Zapora: zmienione reguły własne: {changed}, wyłączone obce: {disabled}");
     }
@@ -212,6 +282,7 @@ public sealed class LockdownEngine
         File.Delete(Paths.PendingFile);
         File.Delete(Paths.PrevConfigFile);
         GuardTask.Delete(GuardTask.RevertName);
+        RememberGoodConfig();
         return 0;
     }
 
@@ -228,6 +299,8 @@ public sealed class LockdownEngine
             CleanupTasks();
             File.Delete(Paths.SnapshotFile);
             File.Delete(Paths.PrevConfigFile);
+            File.Delete(Paths.LastGoodConfigFile);
+            File.Delete(Paths.WarningsFile);
             File.Delete(Path.Combine(Paths.InstallDir, "guard.ps1"));
             _log("Blokada w pełni wycofana");
         }

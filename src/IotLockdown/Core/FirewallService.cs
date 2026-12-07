@@ -47,7 +47,8 @@ public sealed class FirewallService
     /// Doprowadza reguły grupy do zgodności ze specyfikacją. Reguły niezmienione nie są ruszane,
     /// więc trwające połączenia (np. sesja zdalna) nie tracą swojej reguły.
     /// </summary>
-    public int Sync(IReadOnlyList<RuleSpec> specs, RuleSnapshot snapshot, Action<string> log)
+    /// <param name="tolerant">true = błąd jednej reguły nie przerywa tworzenia pozostałych.</param>
+    public int Sync(IReadOnlyList<RuleSpec> specs, RuleSnapshot snapshot, Action<string> log, bool tolerant = false)
     {
         var existing = new Dictionary<string, List<string>>();
         foreach (dynamic r in _policy.Rules)
@@ -71,11 +72,18 @@ public sealed class FirewallService
                 continue;
             }
 
-            for (var i = 0; i < (present?.Count ?? 0); i++) _policy.Rules.Remove(spec.Name);
-            _policy.Rules.Add(Create(spec));
-            newSnap[spec.Name] = new SnapEntry { SpecKey = spec.Key, Fingerprint = Fingerprint(_policy.Rules.Item(spec.Name)) };
-            log($"Reguła {(present == null ? "utworzona" : "odtworzona")}: {spec.Name}");
-            changed++;
+            try
+            {
+                for (var i = 0; i < (present?.Count ?? 0); i++) _policy.Rules.Remove(spec.Name);
+                _policy.Rules.Add(Create(spec));
+                newSnap[spec.Name] = new SnapEntry { SpecKey = spec.Key, Fingerprint = Fingerprint(_policy.Rules.Item(spec.Name)) };
+                log($"Reguła {(present == null ? "utworzona" : "odtworzona")}: {spec.Name}");
+                changed++;
+            }
+            catch (Exception ex) when (tolerant)
+            {
+                log($"BŁĄD: reguła {spec.Name}: {ex.Message}");
+            }
         }
 
         foreach (var (name, list) in existing)

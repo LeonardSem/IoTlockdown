@@ -63,7 +63,25 @@ public sealed class Config
     public static Config Load(string path) =>
         File.Exists(path) ? FromJson(File.ReadAllText(path)) : new Config();
 
-    public void Save(string path) => File.WriteAllText(path, ToJson());
+    /// <summary>Wczytuje plik, a gdy go brak lub jest uszkodzony - kopię. null = żaden nie jest czytelny.</summary>
+    public static Config? LoadWithFallback(string path, string fallback, out bool usedFallback)
+    {
+        usedFallback = false;
+        foreach (var candidate in new[] { path, fallback })
+        {
+            try
+            {
+                if (!File.Exists(candidate)) continue;
+                usedFallback = candidate == fallback;
+                return FromJson(File.ReadAllText(candidate));
+            }
+            catch (Exception ex) when (ex is JsonException or IOException) { }
+        }
+        usedFallback = false;
+        return null;
+    }
+
+    public void Save(string path) => IotLockdown.Core.Files.WriteAtomic(path, ToJson());
 }
 
 public static class InputCheck

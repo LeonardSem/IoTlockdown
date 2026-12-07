@@ -23,6 +23,11 @@ internal sealed class MainForm : Form
         HideSelection = false,
     };
     private readonly ToolStripStatusLabel _hint = new();
+    private readonly Label _warnings = new()
+    {
+        Dock = DockStyle.Top, AutoSize = true, ForeColor = Color.Firebrick,
+        Padding = new Padding(10, 3, 10, 6), Visible = false,
+    };
 
     public MainForm(Config cfg)
     {
@@ -56,6 +61,8 @@ internal sealed class MainForm : Form
         _list.DoubleClick += OnEdit;
 
         Controls.Add(_list);
+        // Przy dokowaniu do góry kontrolka dodana później leży wyżej - ostrzeżenia trafiają pod przyciski
+        Controls.Add(_warnings);
         Controls.Add(top);
         Controls.Add(bottom);
         Controls.Add(statusBar);
@@ -153,6 +160,10 @@ internal sealed class MainForm : Form
         _apply.Text = locked && !rollingBack ? "Zastosuj zmiany" : "Włącz blokadę";
         _apply.Enabled = !locked || rollingBack || Dirty;
         _rollback.Enabled = locked;
+
+        var warnings = locked && File.Exists(Paths.WarningsFile) ? File.ReadAllText(Paths.WarningsFile).Trim() : "";
+        _warnings.Text = warnings.Length > 0 ? "UWAGA: " + warnings : "";
+        _warnings.Visible = warnings.Length > 0;
         _edit.Enabled = _remove.Enabled = SelectedRule != null;
 
         var programs = _cfg.Programs.Count(p => p.Enabled);
