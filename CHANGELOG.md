@@ -1,14 +1,13 @@
 # Changelog
 
-## 1.1.0 (w przygotowaniu)
+## 1.1.0 - 2026-12-07
 
 ### Dodane
 - Eksport i import ustawień do pliku; hasło tylko na życzenie. Przy imporcie brakujące programy można
   wskazać w nowej lokalizacji albo pominąć.
 - Przycisk „Wyłącz tylko aktualizacje” / „Przywróć aktualizacje”, działający bez zmian w zaporze.
 - Przy włączaniu i stosowaniu zmian wybór: Windows Update wyłączone albo dozwolone (svchost, TCP 80/443).
-- Przy wycofywaniu wybór: przywrócić wszystko albo zostawić aktualizacje wyłączone i pilnowane przez strażnika;
-  przycisk „Przywróć aktualizacje”.
+- Przy wycofywaniu wybór: przywrócić wszystko albo zostawić aktualizacje wyłączone i pilnowane przez strażnika.
 - Ostrzeżenie w oknie i logu, gdy zasady grupy lub zapora innej firmy osłabiają blokadę.
 
 ### Zmienione
@@ -29,3 +28,16 @@
 - Brak karty sieciowej nie blokuje wycofania (ostrzeżenie w logu).
 - Wycofanie próbuje przywrócić oryginalny typ wartości `LogFilePath` w profilach zapory
   (jeszcze niepotwierdzone testem na czystym systemie).
+- Wycofanie samej zapory na komputerze z blokadą z wersji 1.0 najpierw podmienia kopię programu używaną przez
+  strażnika, żeby nie założył blokady od nowa.
+
+### Aktualizacja z 1.0
+- Uruchom nowy `IotLockdown.exe`, kliknij „Zastosuj zmiany” i potwierdź. Dopiero wtedy strażnik używa nowej wersji.
+- Konfiguracja i kopie stanu z 1.0 są zgodne; aktualizacje domyślnie pozostają wyłączone.
+- Wpisy `svchost.exe` i pliki inne niż `.exe` są od tej wersji pomijane (czerwone na liście).
+
+### Znane ograniczenia
+- Reguły dla skryptów `.bat` i osobny typ „port nasłuchu” nie są jeszcze dostępne (planowane później).
+
+## 1.0
+- Pierwsza wersja.
