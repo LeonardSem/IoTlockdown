@@ -146,10 +146,12 @@ internal sealed class MainForm : Form
     private void UpdateState()
     {
         var locked = LockdownEngine.IsLocked;
-        _status.Text = locked ? "Blokada: WŁĄCZONA" : "Blokada: WYŁĄCZONA";
-        _status.ForeColor = locked ? Color.ForestGreen : Color.Firebrick;
-        _apply.Text = locked ? "Zastosuj zmiany" : "Włącz blokadę";
-        _apply.Enabled = !locked || Dirty;
+        var rollingBack = LockdownEngine.IsRollingBack;
+        _status.Text = rollingBack ? "Wycofywanie NIEDOKOŃCZONE"
+            : locked ? "Blokada: WŁĄCZONA" : "Blokada: WYŁĄCZONA";
+        _status.ForeColor = rollingBack ? Color.DarkOrange : locked ? Color.ForestGreen : Color.Firebrick;
+        _apply.Text = locked && !rollingBack ? "Zastosuj zmiany" : "Włącz blokadę";
+        _apply.Enabled = !locked || rollingBack || Dirty;
         _rollback.Enabled = locked;
         _edit.Enabled = _remove.Enabled = SelectedRule != null;
 
@@ -157,7 +159,8 @@ internal sealed class MainForm : Form
         var addresses = _cfg.Addresses.Count(a => a.Enabled);
         _hint.Text = $"Dozwolone programy: {programs}, adresy: {addresses}." +
                      (Dirty ? (locked ? "  Są niezastosowane zmiany." : "  Lista nie jest zapisana.") : "") +
-                     (locked ? $"  Strażnik sprawdza blokadę co {GuardTask.GuardMinutes} min." : "");
+                     (rollingBack ? $"  Wycofanie jest ponawiane co {GuardTask.GuardMinutes} min."
+                         : locked ? $"  Strażnik sprawdza blokadę co {GuardTask.GuardMinutes} min." : "");
     }
 
     // ---------- edycja listy ----------
@@ -269,8 +272,12 @@ internal sealed class MainForm : Form
             catch (Exception ex)
             {
                 var reverted = "Poprzedni stan został przywrócony.";
-                try { await Task.Run(engine.RevertPending); }
-                catch (Exception revertEx) { reverted = $"Przywracanie poprzedniego stanu nie powiodło się: {revertEx.Message}"; }
+                var retry = $"Próba będzie ponawiana automatycznie co {GuardTask.RevertRetryMinutes} min.";
+                try
+                {
+                    if (await Task.Run(engine.RevertPending) > 0) reverted = $"Przywracanie zakończyło się błędami. {retry}";
+                }
+                catch (Exception revertEx) { reverted = $"Przywracanie poprzedniego stanu nie powiodło się: {revertEx.Message}\n{retry}"; }
                 Ui.Error(this, $"Nie udało się zastosować blokady:\n{ex.Message}\n\n{reverted}");
                 return;
             }
@@ -281,7 +288,9 @@ internal sealed class MainForm : Form
 
             if (answer == DialogResult.OK)
             {
-                await Task.Run(engine.Confirm);
+                if (!await Task.Run(engine.Confirm))
+                    Ui.Error(this, "Zmiany NIE zostały zachowane - czas na potwierdzenie minął i trwa lub zakończył się powrót " +
+                                   "do poprzedniego stanu. Sprawdź status blokady i w razie potrzeby zastosuj ponownie.");
             }
             else
             {
@@ -292,7 +301,8 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Ui.Error(this, ex.Message);
+            Ui.Error(this, ex.Message + (LockdownEngine.IsPending
+                ? $"\n\nPowrót do poprzedniego stanu będzie ponawiany co {GuardTask.RevertRetryMinutes} min." : ""));
         }
         finally
         {
@@ -312,7 +322,8 @@ internal sealed class MainForm : Form
         {
             var errors = await Task.Run(engine.Rollback);
             if (errors == 0) Ui.Info(this, "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
-            else Ui.Error(this, $"Wycofanie zakończyło się błędami ({errors}). Kopie stanu zostały zachowane - spróbuj ponownie.\n\n" +
+            else Ui.Error(this, $"Wycofanie zakończyło się błędami ({errors}). Kopie stanu zostały zachowane, " +
+                                $"a program ponowi próbę za maks. {GuardTask.GuardMinutes} min.\n\n" +
                                 string.Join("\n", log.TakeLast(15)));
         }
         catch (Exception ex)

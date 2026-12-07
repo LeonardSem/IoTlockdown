@@ -8,6 +8,8 @@ public sealed class PendingInfo
     /// <summary>true = po braku potwierdzenia wracamy do config.previous.json; false = pełne wycofanie.</summary>
     public bool HasPrevious { get; set; }
     public DateTime Deadline { get; set; }
+    /// <summary>true = powrót już się rozpoczął; takich zmian nie można potwierdzić.</summary>
+    public bool Reverting { get; set; }
 }
 
 /// <summary>Zakładanie, pilnowanie i wycofywanie blokady. Wspólne dla okna, strażnika i zadania powrotu.</summary>
@@ -15,6 +17,9 @@ public sealed class LockdownEngine
 {
     public const int ConfirmSeconds = 60;
     private const int RevertTaskSeconds = 90;
+    /// <summary>Termin zabezpieczający na czas samego stosowania - działa, gdy program padnie w połowie.</summary>
+    private const int ApplyGuardSeconds = 600;
+    private const string RollingBackMark = "RollingBack";
     private static readonly string[] GuardServices = { "wuauserv", "UsoSvc", "DoSvc" };
 
     private readonly Action<string> _log;
@@ -31,24 +36,52 @@ public sealed class LockdownEngine
     public static bool IsLocked => File.Exists(Paths.StateFile);
     public static bool IsPending => File.Exists(Paths.PendingFile);
 
+    /// <summary>Wycofanie zaczęte i niedokończone - ma być ponawiane, a blokada nie może być "naprawiana".</summary>
+    public static bool IsRollingBack => IsLocked && File.Exists(Paths.ModeFile)
+                                        && File.ReadAllText(Paths.ModeFile).Trim() == RollingBackMark;
+
+    /// <summary>Czy zadanie powrotu ma już działać (zapas 5 s, bo harmonogram obcina ułamki sekund).</summary>
+    public static bool IsDue(DateTime now, DateTime deadline) => now >= deadline.AddSeconds(-5);
+
     public void Apply(Config cfg, bool withPending) => Exclusive(() => ApplyCore(cfg, withPending));
 
-    public void Confirm() => Exclusive(() =>
+    /// <summary>false = nie ma już czego potwierdzać (zmiany zostały lub właśnie są cofane).</summary>
+    public bool Confirm() => Exclusive(() =>
     {
+        if (!IsLocked || !IsPending || IsRollingBack || ReadPending().Reverting)
+        {
+            _log("Potwierdzenie odrzucone - zmiany zostały już cofnięte");
+            return false;
+        }
         File.Delete(Paths.PendingFile);
         File.Delete(Paths.PrevConfigFile);
         GuardTask.Delete(GuardTask.RevertName);
         _log("Zmiany potwierdzone");
-        return 0;
+        return true;
     });
 
+    /// <summary>Natychmiastowy powrót (przycisk w oknie lub błąd stosowania).</summary>
     public int RevertPending() => Exclusive(RevertPendingCore);
+
+    /// <summary>Powrót z zadania harmonogramu - dopiero po terminie.</summary>
+    public int RevertIfDue() => Exclusive(() =>
+    {
+        // Instancja, która czekała na koniec stosowania, nie może cofnąć zmian przed nowym terminem
+        if (IsLocked && IsPending && !IsDue(DateTime.Now, ReadPending().Deadline)) return 0;
+        return RevertPendingCore();
+    });
 
     public int Rollback() => Exclusive(RollbackCore);
 
     public void Guard() => Exclusive(() =>
     {
-        if (!IsLocked || !File.Exists(Paths.ConfigFile)) return 0;
+        if (!IsLocked)
+        {
+            CleanupTasks();
+            return 0;
+        }
+        if (IsRollingBack) return RollbackCore();
+        if (!File.Exists(Paths.ConfigFile)) return 0;
         if (IsPending)
         {
             // Zadanie powrotu powinno zadziałać samo; strażnik przejmuje to dopiero, gdy zawiodło
@@ -72,20 +105,41 @@ public sealed class LockdownEngine
     private int ApplyCore(Config cfg, bool withPending)
     {
         Directory.CreateDirectory(Paths.InstallDir);
-        var wasLocked = IsLocked;
-        if (!wasLocked) SystemState.Save(_log);
+        // Najpierw to, co może zawieść bez zmiany czegokolwiek w systemie
         InstallExe();
 
+        var wasLocked = IsLocked;
+        var wasRollingBack = IsRollingBack;
+        var wasPending = IsPending;
+        if (!wasLocked) SystemState.Save(_log);
+
+        var hasPrevious = false;
         if (withPending)
         {
-            var hasPrevious = wasLocked && File.Exists(Paths.ConfigFile);
-            if (hasPrevious) File.Copy(Paths.ConfigFile, Paths.PrevConfigFile, true);
-            else File.Delete(Paths.PrevConfigFile);
-            var deadline = DateTime.Now.AddSeconds(RevertTaskSeconds);
-            File.WriteAllText(Paths.PendingFile,
-                JsonSerializer.Serialize(new PendingInfo { HasPrevious = hasPrevious, Deadline = deadline }));
-            GuardTask.CreateRevert(deadline);
+            try
+            {
+                if (wasPending && !wasRollingBack)
+                {
+                    // Poprzednie zmiany nadal czekają: punktem powrotu zostaje ostatnia POTWIERDZONA konfiguracja
+                    hasPrevious = ReadPending().HasPrevious;
+                }
+                else
+                {
+                    hasPrevious = wasLocked && !wasRollingBack && File.Exists(Paths.ConfigFile);
+                    if (hasPrevious) File.Copy(Paths.ConfigFile, Paths.PrevConfigFile, true);
+                    else File.Delete(Paths.PrevConfigFile);
+                }
+                SchedulePending(hasPrevious, ApplyGuardSeconds);
+            }
+            catch when (!wasLocked)
+            {
+                // Nic jeszcze nie zostało zmienione - nie zostawiamy śladu "blokada założona"
+                File.Delete(Paths.PendingFile);
+                File.Delete(Paths.StateFile);
+                throw;
+            }
         }
+        File.Delete(Paths.ModeFile);
 
         cfg.Save(Paths.ConfigFile);
         Enforce(cfg, full: true);
@@ -93,8 +147,17 @@ public sealed class LockdownEngine
         SystemState.DisableUpdateServices(SystemState.WuServices, _log);
         SystemState.DisableIPv6(_log);
         GuardTask.CreateGuard();
+        // Czas na potwierdzenie liczy się od zakończenia stosowania, nie od jego początku
+        if (withPending) SchedulePending(hasPrevious, RevertTaskSeconds);
         _log("Blokada zastosowana");
         return 0;
+    }
+
+    private static void SchedulePending(bool hasPrevious, int seconds)
+    {
+        var deadline = DateTime.Now.AddSeconds(seconds);
+        WritePending(new PendingInfo { HasPrevious = hasPrevious, Deadline = deadline });
+        GuardTask.CreateRevert(deadline);
     }
 
     private void Enforce(Config cfg, bool full)
@@ -117,50 +180,75 @@ public sealed class LockdownEngine
             _log($"Zapora: zmienione reguły własne: {changed}, wyłączone obce: {disabled}");
     }
 
+    /// <remarks>pending.json i zadania znikają dopiero po udanym powrocie - nieudany zostanie ponowiony.</remarks>
     private int RevertPendingCore()
     {
+        if (!IsLocked)
+        {
+            CleanupTasks();
+            return 0;
+        }
+        if (IsRollingBack) return RollbackCore();
         if (!IsPending)
         {
             GuardTask.Delete(GuardTask.RevertName);
             return 0;
         }
+
         var pending = ReadPending();
-        File.Delete(Paths.PendingFile);
-        var errors = 0;
-        if (pending.HasPrevious && File.Exists(Paths.PrevConfigFile))
-        {
-            _log("Brak potwierdzenia - powrót do poprzedniej konfiguracji");
-            File.Copy(Paths.PrevConfigFile, Paths.ConfigFile, true);
-            File.Delete(Paths.PrevConfigFile);
-            Enforce(Config.Load(Paths.ConfigFile), full: true);
-        }
-        else
+        pending.Reverting = true;
+        WritePending(pending);
+
+        if (!pending.HasPrevious || !File.Exists(Paths.PrevConfigFile))
         {
             _log("Brak potwierdzenia - pełne wycofanie blokady");
-            errors = RollbackCore();
+            return RollbackCore();
         }
+
+        _log("Brak potwierdzenia - powrót do poprzedniej konfiguracji");
+        File.Copy(Paths.PrevConfigFile, Paths.ConfigFile, true);
+        Enforce(Config.Load(Paths.ConfigFile), full: true);
+        File.Delete(Paths.PendingFile);
+        File.Delete(Paths.PrevConfigFile);
         GuardTask.Delete(GuardTask.RevertName);
-        return errors;
+        return 0;
     }
 
     private int RollbackCore()
     {
         if (!IsLocked) throw new InvalidOperationException("Brak zapisanego stanu początkowego - blokada nie jest założona.");
-        // Zadania najpierw, żeby strażnik nie cofał przywracanych zmian
-        GuardTask.Delete(GuardTask.GuardName);
-        GuardTask.Delete(GuardTask.RevertName);
-        File.Delete(Paths.PendingFile);
+        // Znacznik najpierw: od tej chwili strażnik ponawia wycofanie zamiast zakładać blokadę
+        Files.WriteAtomic(Paths.ModeFile, RollingBackMark);
+        EnsureRetryTask();
 
         var errors = SystemState.Restore(_log);
         if (errors == 0)
         {
+            CleanupTasks();
             File.Delete(Paths.SnapshotFile);
             File.Delete(Paths.PrevConfigFile);
             File.Delete(Path.Combine(Paths.InstallDir, "guard.ps1"));
             _log("Blokada w pełni wycofana");
         }
-        else _log($"Wycofanie zakończone z błędami ({errors}) - kopie stanu zostają, można ponowić");
+        else _log($"Wycofanie zakończone z błędami ({errors}) - kopie stanu zostają, próba zostanie ponowiona");
         return errors;
+    }
+
+    private void EnsureRetryTask()
+    {
+        try
+        {
+            if (File.Exists(Paths.InstalledExe) && !GuardTask.Exists(GuardTask.GuardName)) GuardTask.CreateGuard();
+        }
+        catch (Exception ex) { _log($"Ostrzeżenie: nie udało się zaplanować ponawiania wycofania: {ex.Message}"); }
+    }
+
+    private static void CleanupTasks()
+    {
+        File.Delete(Paths.PendingFile);
+        File.Delete(Paths.ModeFile);
+        GuardTask.Delete(GuardTask.RevertName);
+        GuardTask.Delete(GuardTask.GuardName);
     }
 
     /// <summary>Strażnik i zadanie powrotu uruchamiają kopię z Program Files, niezależną od miejsca, z którego otwarto okno.</summary>
@@ -179,6 +267,9 @@ public sealed class LockdownEngine
             }
         }
     }
+
+    private static void WritePending(PendingInfo info) =>
+        Files.WriteAtomic(Paths.PendingFile, JsonSerializer.Serialize(info));
 
     private static PendingInfo ReadPending()
     {

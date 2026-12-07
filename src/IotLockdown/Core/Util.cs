@@ -20,6 +20,18 @@ public static class Paths
     public static string SnapshotFile => Path.Combine(InstallDir, "rules.snapshot.json");
     public static string LogFile => Path.Combine(InstallDir, "iot-lockdown.log");
     public static string InstalledExe => Path.Combine(InstallDir, "IotLockdown.exe");
+    public static string ModeFile => Path.Combine(InstallDir, "mode.txt");
+}
+
+public static class Files
+{
+    /// <summary>Zapis przez plik tymczasowy - zanik zasilania nie zostawia pliku uciętego w połowie.</summary>
+    public static void WriteAtomic(string path, string content)
+    {
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, content);
+        File.Move(temp, path, true);
+    }
 }
 
 public static class Native

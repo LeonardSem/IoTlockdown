@@ -9,6 +9,7 @@ public static class GuardTask
     public const string GuardName = "IOT-Lockdown-Guard";
     public const string RevertName = "IOT-Lockdown-Revert";
     public const int GuardMinutes = 5;
+    public const int RevertRetryMinutes = 2;
 
     public static void CreateGuard()
     {
@@ -25,14 +26,18 @@ public static class GuardTask
 
     public static void CreateRevert(DateTime when)
     {
+        // Powtarzane aż do udanego powrotu, który sam usuwa zadanie
         var triggers = $"""
                 <TimeTrigger>
+                  <Repetition><Interval>PT{RevertRetryMinutes}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
                   <StartBoundary>{when:yyyy-MM-ddTHH:mm:ss}</StartBoundary>
                   <Enabled>true</Enabled>
                 </TimeTrigger>
             """;
         Create(RevertName, triggers, "--revert-pending");
     }
+
+    public static bool Exists(string name) => Native.Run("schtasks.exe", $"/query /tn \"{name}\"").Code == 0;
 
     public static void Delete(string name) => Native.Run("schtasks.exe", $"/delete /tn \"{name}\" /f");
 

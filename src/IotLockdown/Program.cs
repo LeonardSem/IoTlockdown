@@ -18,7 +18,7 @@ internal static class Program
         try
         {
             if (args.Contains("--guard")) { new LockdownEngine().Guard(); return 0; }
-            if (args.Contains("--revert-pending")) return new LockdownEngine().RevertPending();
+            if (args.Contains("--revert-pending")) return new LockdownEngine().RevertIfDue();
             if (args.Contains("--dry-run")) return DryRun(args);
         }
         catch (Exception ex)

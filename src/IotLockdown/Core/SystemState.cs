@@ -24,6 +24,13 @@ public static class SystemState
     private static string RegBackupPath(string key) =>
         Path.Combine(Paths.InstallDir, key.Replace('\\', '_').Replace(':', '_') + ".reg");
 
+    private static readonly string[] FwProfiles = { "DomainProfile", "StandardProfile", "PublicProfile" };
+
+    private static string FwLogKey(string profile) =>
+        $@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{profile}\Logging";
+
+    private sealed record RegText(string Value, string Kind);
+
     private static string ServiceKey(string name) => $@"SYSTEM\CurrentControlSet\Services\{name}";
 
     /// <summary>Zapisuje stan początkowy. Rzuca wyjątek, zanim cokolwiek w systemie zostanie zmienione.</summary>
@@ -58,8 +65,21 @@ public static class SystemState
         if (psCode != 0) throw new InvalidOperationException($"Nie udało się odczytać stanu IPv6: {psOut.Trim()}");
         var ipv6 = psOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-        var state = new { Created = DateTime.Now.ToString("s"), Registry = registry, Services = services, IPv6Enabled = ipv6 };
-        File.WriteAllText(Paths.StateFile, JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
+        // Import kopii zapory zmienia typ tej wartości z REG_EXPAND_SZ na REG_SZ, więc pamiętamy ją osobno
+        var logPaths = new Dictionary<string, RegText>();
+        foreach (var profile in FwProfiles)
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(FwLogKey(profile));
+            if (k?.GetValue("LogFilePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string value)
+                logPaths[profile] = new RegText(value, k.GetValueKind("LogFilePath").ToString());
+        }
+
+        var state = new
+        {
+            Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
+            IPv6Enabled = ipv6, FwLogPaths = logPaths,
+        };
+        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
         log($"Stan początkowy zapisany w {Paths.InstallDir}");
     }
 
@@ -73,6 +93,7 @@ public static class SystemState
         var (code, output) = Native.Run("netsh.exe", $"advfirewall import \"{Paths.FwBackup}\"");
         if (code == 0) log("Zapora przywrócona z kopii");
         else { log($"BŁĄD: import zapory (kod {code}): {output.Trim()}"); errors++; }
+        RestoreLogPaths(root, log);
 
         if (root.TryGetProperty("Registry", out var reg))
             foreach (var p in reg.EnumerateObject())
@@ -95,11 +116,15 @@ public static class SystemState
             {
                 try
                 {
-                    using var k = Registry.LocalMachine.OpenSubKey(ServiceKey(p.Name), true)
+                    using var k = Registry.LocalMachine.OpenSubKey(ServiceKey(p.Name))
                                   ?? throw new InvalidOperationException("brak klucza usługi");
                     var want = p.Value.GetInt32();
+                    // Do zapisu otwieramy tylko przy różnicy - klucze usług chronionych mogą na to nie pozwalać
                     if (k.GetValue("Start") is not int now || now != want)
-                        k.SetValue("Start", want, RegistryValueKind.DWord);
+                    {
+                        using var writable = Registry.LocalMachine.OpenSubKey(ServiceKey(p.Name), true)!;
+                        writable.SetValue("Start", want, RegistryValueKind.DWord);
+                    }
                     log($"Usługa {p.Name}: Start={want}");
                 }
                 catch (Exception ex) { log($"BŁĄD: usługa {p.Name}: {ex.Message}"); errors++; }
@@ -113,7 +138,17 @@ public static class SystemState
             else if (v6.ValueKind == JsonValueKind.String) names.Add(v6.GetString() ?? "");
         }
         // Wersja 1.0.0 zapisywała w tej liście także komunikaty CLIXML PowerShella - to nie są nazwy kart
-        foreach (var name in names.Where(n => n.Length > 0 && !n.StartsWith("#<") && !n.StartsWith("<Objs")))
+        var saved = names.Where(n => n.Length > 0 && !n.StartsWith("#<") && !n.StartsWith("<Objs")).ToList();
+
+        var (listCode, listOut) = Native.PowerShell("Get-NetAdapterBinding -ComponentID ms_tcpip6 | ForEach-Object Name");
+        // Gdy listy kart nie da się odczytać, próbujemy wszystkich zapisanych
+        var present = listCode == 0
+            ? listOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : saved.ToArray();
+        foreach (var name in MissingAdapters(saved, present))
+            log($"Ostrzeżenie: brak karty '{name}' - IPv6 na niej nie zostało przywrócone");
+
+        foreach (var name in saved.Except(MissingAdapters(saved, present)))
         {
             var (c, o) = Native.PowerShell($"Enable-NetAdapterBinding -Name '{name.Replace("'", "''")}' -ComponentID ms_tcpip6");
             if (c != 0) { log($"BŁĄD: IPv6 na '{name}': {o.Trim()}"); errors++; }
@@ -127,6 +162,31 @@ public static class SystemState
             foreach (var key in PolicyKeys) File.Delete(RegBackupPath(key));
         }
         return errors;
+    }
+
+    /// <summary>Karty z kopii stanu, których już nie ma (usunięte lub przemianowane).</summary>
+    public static List<string> MissingAdapters(IEnumerable<string> saved, IEnumerable<string> present)
+    {
+        var set = new HashSet<string>(present, StringComparer.OrdinalIgnoreCase);
+        return saved.Where(n => !set.Contains(n)).ToList();
+    }
+
+    /// <summary>Przywraca typ i treść ścieżki dziennika zapory. Niepowodzenie nie blokuje wycofania.</summary>
+    private static void RestoreLogPaths(JsonElement root, Action<string> log)
+    {
+        // Blokada założona wcześniejszą wersją nie ma tych danych
+        if (!root.TryGetProperty("FwLogPaths", out var paths)) return;
+        foreach (var p in paths.EnumerateObject())
+        {
+            try
+            {
+                var value = p.Value.GetProperty("Value").GetString()!;
+                var kind = Enum.Parse<RegistryValueKind>(p.Value.GetProperty("Kind").GetString()!);
+                using var k = Registry.LocalMachine.OpenSubKey(FwLogKey(p.Name), true);
+                k?.SetValue("LogFilePath", value, kind);
+            }
+            catch (Exception ex) { log($"Ostrzeżenie: ścieżka dziennika zapory ({p.Name}): {ex.Message}"); }
+        }
     }
 
     public static void DisableIPv6(Action<string> log)
