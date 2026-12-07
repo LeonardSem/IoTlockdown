@@ -224,7 +224,7 @@ internal sealed class SettingsDialog : Form
         Ui.BuildDialog(this, "Ustawienia", ok,
             ("Sieć:", Ui.Column(_ntp, _ping,
                 Ui.Text("DNS i DHCP są wykrywane automatycznie z ustawień karty sieciowej."),
-                Ui.Text("Windows Update i IPv6 są przy włączonej blokadzie zawsze wyłączone."))),
+                Ui.Text("IPv6 jest przy włączonej blokadzie zawsze wyłączone. O Windows Update program pyta przy włączaniu."))),
             ("Hasło:", Ui.Column(_passwordState, Ui.Row(Ui.Btn("Ustaw / zmień hasło...", OnSetPassword), _removePassword),
                 Ui.Text("Hasło chroni okno programu przed przypadkową zmianą.\nNie zabezpiecza przed administratorem Windows."))));
         UpdatePasswordState();
@@ -256,6 +256,49 @@ internal sealed class SettingsDialog : Form
         var set = _settings.PasswordHash != null;
         _passwordState.Text = set ? "Hasło jest ustawione." : "Hasło nie jest ustawione.";
         _removePassword.Enabled = set;
+    }
+}
+
+/// <summary>Pytanie o Windows Update przed włączeniem blokady lub zastosowaniem zmian.</summary>
+internal sealed class UpdateChoiceDialog : Form
+{
+    private readonly RadioButton _block = new() { Text = "Wyłącz aktualizacje (zalecane)", AutoSize = true };
+    private readonly RadioButton _allow = new() { Text = "Zostaw aktualizacje włączone i przepuść je przez zaporę", AutoSize = true };
+
+    public bool BlockUpdates => _block.Checked;
+
+    public UpdateChoiceDialog(bool blockUpdates, bool firstTime)
+    {
+        _block.Checked = blockUpdates;
+        _allow.Checked = !blockUpdates;
+        var note = Ui.Text("\"Włączone\" otwiera dla svchost.exe porty TCP 80 i 443 do całego internetu.\n" +
+                           "Korzystać z nich będą także inne usługi Windows, nie tylko Windows Update.");
+        note.ForeColor = Color.Firebrick;
+        var rows = new List<(string, Control)>
+        {
+            ("Windows Update:", Ui.Column(_block, _allow)),
+            ("", note),
+        };
+        if (firstTime)
+            rows.Add(("", Ui.Text("Jeśli nie potwierdzisz zmian w ciągu 60 s, wróci cały stan sprzed blokady,\n" +
+                                  "łącznie z aktualizacjami.")));
+        Ui.BuildDialog(this, "Aktualizacje Windows", Ui.Btn("Dalej", (_, _) => DialogResult = DialogResult.OK), rows.ToArray());
+    }
+}
+
+internal sealed class RollbackDialog : Form
+{
+    private readonly RadioButton _keep = new() { Text = "Wycofaj zaporę, aktualizacje zostaw wyłączone", AutoSize = true, Checked = true };
+    private readonly RadioButton _all = new() { Text = "Przywróć wszystko, także aktualizacje", AutoSize = true };
+
+    public bool KeepUpdatesBlocked => _keep.Checked;
+
+    public RollbackDialog()
+    {
+        Ui.BuildDialog(this, "Wycofaj blokadę", Ui.Btn("Wycofaj", (_, _) => DialogResult = DialogResult.OK),
+            ("Zakres:", Ui.Column(_keep, _all)),
+            ("", Ui.Text("Zapora i IPv6 wrócą do stanu sprzed blokady. Lista dozwolonych programów zostanie zachowana.\n" +
+                         "Przy pierwszej opcji strażnik nadal pilnuje, żeby Windows się nie aktualizował.")));
     }
 }
 

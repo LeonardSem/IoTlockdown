@@ -40,6 +40,8 @@ public sealed class AppSettings
 {
     public bool AllowNtp { get; set; } = true;
     public bool AllowPing { get; set; }
+    /// <summary>true = Windows Update wyłączone; false = dozwolone mimo blokady (svchost, TCP 80/443).</summary>
+    public bool BlockUpdates { get; set; } = true;
     public string? PasswordHash { get; set; }
 }
 

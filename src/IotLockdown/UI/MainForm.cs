@@ -88,6 +88,8 @@ internal sealed class MainForm : Form
         else AddSystemRow("DNS", "nie wykryto serwera DNS - nazwy nie będą rozwiązywane", "brak reguły").ForeColor = Color.Firebrick;
         if (_net.Dhcp) AddSystemRow("DHCP", "UDP 67/68", "karta pobiera adres automatycznie");
         AddSystemRow("ICMP", "komunikat o fragmentacji (wymagany przy LTE)", "tylko przychodzący");
+        if (!_cfg.Settings.BlockUpdates)
+            AddSystemRow("Windows Update", "svchost.exe, TCP 80,443 (także inne usługi Windows)", "wybrane przy włączaniu");
         if (_cfg.Settings.AllowNtp) AddSystemRow("Synchronizacja czasu", "UDP 123", "z Ustawień");
         if (_cfg.Settings.AllowPing) AddSystemRow("Ping", "ICMP echo", "wychodzący + odpowiedź w LAN");
 
@@ -152,14 +154,17 @@ internal sealed class MainForm : Form
 
     private void UpdateState()
     {
+        var mode = LockdownEngine.Mode;
         var locked = LockdownEngine.IsLocked;
-        var rollingBack = LockdownEngine.IsRollingBack;
-        _status.Text = rollingBack ? "Wycofywanie NIEDOKOŃCZONE"
+        var unfinished = LockdownEngine.IsUnfinished;
+        var updatesOnly = mode == LockMode.UpdatesOnly;
+        _status.Text = unfinished ? "Wycofywanie NIEDOKOŃCZONE"
+            : updatesOnly ? "Blokada: WYŁĄCZONA, aktualizacje WYŁĄCZONE"
             : locked ? "Blokada: WŁĄCZONA" : "Blokada: WYŁĄCZONA";
-        _status.ForeColor = rollingBack ? Color.DarkOrange : locked ? Color.ForestGreen : Color.Firebrick;
-        _apply.Text = locked && !rollingBack ? "Zastosuj zmiany" : "Włącz blokadę";
-        _apply.Enabled = !locked || rollingBack || Dirty;
-        _rollback.Enabled = locked;
+        _status.ForeColor = unfinished || updatesOnly ? Color.DarkOrange : locked ? Color.ForestGreen : Color.Firebrick;
+        _apply.Text = mode == LockMode.Locked ? "Zastosuj zmiany" : "Włącz blokadę";
+        _rollback.Text = mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates ? "Przywróć aktualizacje" : "Wycofaj blokadę";
+        _rollback.Enabled = mode != LockMode.Off;
 
         var warnings = locked && File.Exists(Paths.WarningsFile) ? File.ReadAllText(Paths.WarningsFile).Trim() : "";
         _warnings.Text = warnings.Length > 0 ? "UWAGA: " + warnings : "";
@@ -170,7 +175,8 @@ internal sealed class MainForm : Form
         var addresses = _cfg.Addresses.Count(a => a.Enabled);
         _hint.Text = $"Dozwolone programy: {programs}, adresy: {addresses}." +
                      (Dirty ? (locked ? "  Są niezastosowane zmiany." : "  Lista nie jest zapisana.") : "") +
-                     (rollingBack ? $"  Wycofanie jest ponawiane co {GuardTask.GuardMinutes} min."
+                     (unfinished ? $"  Wycofanie jest ponawiane co {GuardTask.GuardMinutes} min."
+                         : updatesOnly ? $"  Strażnik pilnuje wyłączonych aktualizacji co {GuardTask.GuardMinutes} min."
                          : locked ? $"  Strażnik sprawdza blokadę co {GuardTask.GuardMinutes} min." : "");
     }
 
@@ -270,6 +276,15 @@ internal sealed class MainForm : Form
                 "Na liście nie ma żadnego programu z dostępem do internetu. Po włączeniu blokady zdalny dostęp " +
                 "do tego komputera nie będzie możliwy.\n\nKontynuować?")) return;
 
+        // Przy "Zastosuj" zawsze pytamy - to także jedyne miejsce zmiany tego wyboru
+        var firstTime = LockdownEngine.Mode == LockMode.Off;
+        using (var choice = new UpdateChoiceDialog(_cfg.Settings.BlockUpdates, firstTime))
+        {
+            if (choice.ShowDialog(this) != DialogResult.OK) return;
+            _cfg.Settings.BlockUpdates = choice.BlockUpdates;
+        }
+        RefreshList();
+
         var log = new List<string>();
         var engine = new LockdownEngine(log.Add);
         var cfg = Config.FromJson(_cfg.ToJson());
@@ -324,18 +339,31 @@ internal sealed class MainForm : Form
 
     private async void OnRollback(object? sender, EventArgs e)
     {
-        if (!Ui.Ask(this, "Wycofać blokadę i przywrócić stan zapory, zasad Windows Update, usług i IPv6 " +
-                          "sprzed pierwszego włączenia?\n\nLista dozwolonych programów zostanie zachowana.")) return;
+        var onlyUpdates = LockdownEngine.Mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates;
+        var keepBlocked = false;
+        if (onlyUpdates)
+        {
+            if (!Ui.Ask(this, "Przywrócić ustawienia Windows Update sprzed blokady?\n\nSystem znów będzie mógł się aktualizować.")) return;
+        }
+        else
+        {
+            using var dialog = new RollbackDialog();
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            keepBlocked = dialog.KeepUpdatesBlocked;
+        }
         var log = new List<string>();
         var engine = new LockdownEngine(log.Add);
         SetBusy(true);
         try
         {
-            var errors = await Task.Run(engine.Rollback);
-            if (errors == 0) Ui.Info(this, "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
-            else Ui.Error(this, $"Wycofanie zakończyło się błędami ({errors}). Kopie stanu zostały zachowane, " +
-                                $"a program ponowi próbę za maks. {GuardTask.GuardMinutes} min.\n\n" +
-                                string.Join("\n", log.TakeLast(15)));
+            var errors = await Task.Run(() => engine.Rollback(keepBlocked));
+            if (errors > 0)
+                Ui.Error(this, $"Operacja zakończyła się błędami ({errors}). Kopie stanu zostały zachowane, " +
+                               $"a program ponowi próbę za maks. {GuardTask.GuardMinutes} min.\n\n" +
+                               string.Join("\n", log.TakeLast(15)));
+            else if (onlyUpdates) Ui.Info(this, "Ustawienia Windows Update przywrócone. Uruchom ponownie komputer.");
+            else if (keepBlocked) Ui.Info(this, "Zapora przywrócona. Aktualizacje pozostają wyłączone. Uruchom ponownie komputer.");
+            else Ui.Info(this, "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
         }
         catch (Exception ex)
         {

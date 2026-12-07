@@ -10,6 +10,21 @@ public sealed class PendingInfo
     public DateTime Deadline { get; set; }
     /// <summary>true = powrót już się rozpoczął; takich zmian nie można potwierdzić.</summary>
     public bool Reverting { get; set; }
+    /// <summary>true = przed zmianą aktualizacje były wyłączone po wycofaniu; brak potwierdzenia ma tam wrócić.</summary>
+    public bool WasUpdatesOnly { get; set; }
+}
+
+public enum LockMode
+{
+    /// <summary>Nic nie jest założone.</summary>
+    Off,
+    Locked,
+    /// <summary>Zapora przywrócona, aktualizacje nadal wyłączone i pilnowane.</summary>
+    UpdatesOnly,
+    // Stany niedokończone - strażnik ponawia operację
+    RollingBack,
+    RollingBackKeepUpdates,
+    RestoringUpdates,
 }
 
 /// <summary>Zakładanie, pilnowanie i wycofywanie blokady. Wspólne dla okna, strażnika i zadania powrotu.</summary>
@@ -19,7 +34,6 @@ public sealed class LockdownEngine
     private const int RevertTaskSeconds = 90;
     /// <summary>Termin zabezpieczający na czas samego stosowania - działa, gdy program padnie w połowie.</summary>
     private const int ApplyGuardSeconds = 600;
-    private const string RollingBackMark = "RollingBack";
 
     private readonly Action<string> _log;
 
@@ -32,12 +46,28 @@ public sealed class LockdownEngine
         };
     }
 
-    public static bool IsLocked => File.Exists(Paths.StateFile);
+    /// <summary>Są zapisane kopie stanu, więc jest co przywracać lub pilnować.</summary>
+    private static bool HasState => File.Exists(Paths.StateFile);
+
+    public static LockMode Mode =>
+        ParseMode(HasState, File.Exists(Paths.ModeFile) ? File.ReadAllText(Paths.ModeFile) : null);
+
+    /// <summary>Brak znacznika przy istniejącym stanie = blokada (tak zapisywała ją wersja 1.0).</summary>
+    public static LockMode ParseMode(bool hasState, string? mark)
+    {
+        if (!hasState) return LockMode.Off;
+        return Enum.TryParse<LockMode>(mark?.Trim(), out var mode) && mode != LockMode.Off ? mode : LockMode.Locked;
+    }
+
+    /// <summary>Zapora jest (jeszcze) w stanie blokady.</summary>
+    public static bool IsLocked => Mode is LockMode.Locked or LockMode.RollingBack or LockMode.RollingBackKeepUpdates;
+
+    public static bool IsUnfinished =>
+        Mode is LockMode.RollingBack or LockMode.RollingBackKeepUpdates or LockMode.RestoringUpdates;
+
     public static bool IsPending => File.Exists(Paths.PendingFile);
 
-    /// <summary>Wycofanie zaczęte i niedokończone - ma być ponawiane, a blokada nie może być "naprawiana".</summary>
-    public static bool IsRollingBack => IsLocked && File.Exists(Paths.ModeFile)
-                                        && File.ReadAllText(Paths.ModeFile).Trim() == RollingBackMark;
+    private static void SetMode(LockMode mode) => Files.WriteAtomic(Paths.ModeFile, mode.ToString());
 
     /// <summary>Czy zadanie powrotu ma już działać (zapas 5 s, bo harmonogram obcina ułamki sekund).</summary>
     public static bool IsDue(DateTime now, DateTime deadline) => now >= deadline.AddSeconds(-5);
@@ -47,7 +77,7 @@ public sealed class LockdownEngine
     /// <summary>false = nie ma już czego potwierdzać (zmiany zostały lub właśnie są cofane).</summary>
     public bool Confirm() => Exclusive(() =>
     {
-        if (!IsLocked || !IsPending || IsRollingBack || ReadPending().Reverting)
+        if (Mode != LockMode.Locked || !IsPending || ReadPending().Reverting)
         {
             _log("Potwierdzenie odrzucone - zmiany zostały już cofnięte");
             return false;
@@ -67,21 +97,36 @@ public sealed class LockdownEngine
     public int RevertIfDue() => Exclusive(() =>
     {
         // Instancja, która czekała na koniec stosowania, nie może cofnąć zmian przed nowym terminem
-        if (IsLocked && IsPending && !IsDue(DateTime.Now, ReadPending().Deadline)) return 0;
+        if (HasState && IsPending && !IsDue(DateTime.Now, ReadPending().Deadline)) return 0;
         if (IsPending) _log("Minął termin potwierdzenia - powrót z zadania harmonogramu");
         return RevertPendingCore();
     });
 
-    public int Rollback() => Exclusive(RollbackCore);
+    /// <param name="keepUpdatesBlocked">
+    /// true = wraca zapora i IPv6, aktualizacje zostają wyłączone. Bez znaczenia, gdy zostały już tylko aktualizacje.
+    /// </param>
+    public int Rollback(bool keepUpdatesBlocked) => Exclusive(() =>
+        Mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates
+            ? RestoreUpdatesCore()
+            : RollbackCore(keepUpdatesBlocked));
 
     public void Guard() => Exclusive(() =>
     {
-        if (!IsLocked)
+        switch (Mode)
         {
-            CleanupTasks();
-            return 0;
+            case LockMode.Off:
+                CleanupTasks();
+                return 0;
+            case LockMode.RollingBack:
+                return RollbackCore(keepUpdatesBlocked: false);
+            case LockMode.RollingBackKeepUpdates:
+                return RollbackCore(keepUpdatesBlocked: true);
+            case LockMode.RestoringUpdates:
+                return RestoreUpdatesCore();
+            case LockMode.UpdatesOnly:
+                GuardUpdates();
+                return 0;
         }
-        if (IsRollingBack) return RollbackCore();
         if (IsPending)
         {
             // Zadanie powrotu powinno zadziałać samo; strażnik przejmuje to dopiero, gdy zawiodło
@@ -92,6 +137,12 @@ public sealed class LockdownEngine
         return 0;
     });
 
+    private void GuardUpdates()
+    {
+        Step("zasady Windows Update", () => SystemState.BlockWindowsUpdate(_log));
+        Step("usługi aktualizacji", () => SystemState.DisableUpdateServices(SystemState.WuServices, _log));
+    }
+
     /// <summary>Każdy krok osobno: błąd jednego nie może zostawić pozostałych bez ochrony.</summary>
     private void GuardLocked()
     {
@@ -100,8 +151,8 @@ public sealed class LockdownEngine
         // Odczyt przed naprawą - inaczej w logu nie byłoby śladu, że zapora była osłabiona
         Step("stan profili zapory", LogWeakProfiles);
         Enforce(cfg, full: false, tolerant: true);
-        Step("zasady Windows Update", () => SystemState.BlockWindowsUpdate(_log));
-        Step("usługi aktualizacji", () => SystemState.DisableUpdateServices(SystemState.WuServices, _log));
+        // Bez czytelnej konfiguracji przyjmujemy wariant bezpieczny: aktualizacje wyłączone
+        if (cfg?.Settings.BlockUpdates != false) GuardUpdates();
         Step("IPv6", () => SystemState.DisableIPv6(_log));
         Step("zasady grupy i inne zapory", CheckExternal);
     }
@@ -174,30 +225,34 @@ public sealed class LockdownEngine
         // Najpierw to, co może zawieść bez zmiany czegokolwiek w systemie
         InstallExe();
 
-        var wasLocked = IsLocked;
-        var wasRollingBack = IsRollingBack;
+        var mode = Mode;
+        var hadState = HasState;
         var wasPending = IsPending;
-        if (!wasLocked) SystemState.Save(_log);
+        if (!hadState) SystemState.Save(_log);
+        else if (mode == LockMode.UpdatesOnly) SystemState.RefreshNetwork(_log);
 
-        var hasPrevious = false;
+        var pending = new PendingInfo();
         if (withPending)
         {
             try
             {
-                if (wasPending && !wasRollingBack)
+                var old = wasPending ? ReadPending() : null;
+                pending.WasUpdatesOnly = mode is LockMode.UpdatesOnly or LockMode.RollingBackKeepUpdates
+                                         || old?.WasUpdatesOnly == true;
+                if (old != null && mode == LockMode.Locked)
                 {
                     // Poprzednie zmiany nadal czekają: punktem powrotu zostaje ostatnia POTWIERDZONA konfiguracja
-                    hasPrevious = ReadPending().HasPrevious;
+                    pending.HasPrevious = old.HasPrevious;
                 }
                 else
                 {
-                    hasPrevious = wasLocked && !wasRollingBack && File.Exists(Paths.ConfigFile);
-                    if (hasPrevious) File.Copy(Paths.ConfigFile, Paths.PrevConfigFile, true);
+                    pending.HasPrevious = hadState && mode == LockMode.Locked && File.Exists(Paths.ConfigFile);
+                    if (pending.HasPrevious) File.Copy(Paths.ConfigFile, Paths.PrevConfigFile, true);
                     else File.Delete(Paths.PrevConfigFile);
                 }
-                SchedulePending(hasPrevious, ApplyGuardSeconds);
+                SchedulePending(pending, ApplyGuardSeconds);
             }
-            catch when (!wasLocked)
+            catch when (!hadState)
             {
                 // Nic jeszcze nie zostało zmienione - nie zostawiamy śladu "blokada założona"
                 File.Delete(Paths.PendingFile);
@@ -209,22 +264,37 @@ public sealed class LockdownEngine
 
         cfg.Save(Paths.ConfigFile);
         Enforce(cfg, full: true);
-        SystemState.BlockWindowsUpdate(_log);
-        SystemState.DisableUpdateServices(SystemState.WuServices, _log);
+        // Bez wcześniejszego stanu aktualizacji nikt nie ruszał, więc nie ma czego przywracać
+        ApplyUpdateSetting(cfg, restoreIfAllowed: hadState);
         SystemState.DisableIPv6(_log);
         GuardTask.CreateGuard();
         Step("zasady grupy i inne zapory", CheckExternal);
         // Czas na potwierdzenie liczy się od zakończenia stosowania, nie od jego początku
-        if (withPending) SchedulePending(hasPrevious, RevertTaskSeconds);
+        if (withPending) SchedulePending(pending, RevertTaskSeconds);
         _log("Blokada zastosowana");
         return 0;
     }
 
-    private static void SchedulePending(bool hasPrevious, int seconds)
+    private static void SchedulePending(PendingInfo pending, int seconds)
     {
-        var deadline = DateTime.Now.AddSeconds(seconds);
-        WritePending(new PendingInfo { HasPrevious = hasPrevious, Deadline = deadline });
-        GuardTask.CreateRevert(deadline);
+        pending.Deadline = DateTime.Now.AddSeconds(seconds);
+        WritePending(pending);
+        GuardTask.CreateRevert(pending.Deadline);
+    }
+
+    private void ApplyUpdateSetting(Config cfg, bool restoreIfAllowed)
+    {
+        if (cfg.Settings.BlockUpdates)
+        {
+            SystemState.BlockWindowsUpdate(_log);
+            SystemState.DisableUpdateServices(SystemState.WuServices, _log);
+        }
+        else if (restoreIfAllowed)
+        {
+            if (SystemState.RestoreUpdates(_log) > 0)
+                throw new InvalidOperationException("Nie udało się przywrócić ustawień Windows Update - szczegóły w logu.");
+            _log("Windows Update dozwolone");
+        }
     }
 
     /// <param name="cfg">null = nie ruszać własnych reguł (brak czytelnej konfiguracji).</param>
@@ -265,14 +335,21 @@ public sealed class LockdownEngine
     /// <remarks>pending.json i zadania znikają dopiero po udanym powrocie - nieudany zostanie ponowiony.</remarks>
     private int RevertPendingCore()
     {
-        if (!IsLocked)
+        switch (Mode)
         {
-            CleanupTasks();
-            return 0;
+            case LockMode.Off:
+                CleanupTasks();
+                return 0;
+            case LockMode.RollingBack:
+                return RollbackCore(keepUpdatesBlocked: false);
+            case LockMode.RollingBackKeepUpdates:
+                return RollbackCore(keepUpdatesBlocked: true);
+            case LockMode.RestoringUpdates:
+                return RestoreUpdatesCore();
         }
-        if (IsRollingBack) return RollbackCore();
-        if (!IsPending)
+        if (!IsPending || Mode == LockMode.UpdatesOnly)
         {
+            File.Delete(Paths.PendingFile);
             GuardTask.Delete(GuardTask.RevertName);
             return 0;
         }
@@ -283,13 +360,17 @@ public sealed class LockdownEngine
 
         if (!pending.HasPrevious || !File.Exists(Paths.PrevConfigFile))
         {
-            _log("Brak potwierdzenia - pełne wycofanie blokady");
-            return RollbackCore();
+            _log(pending.WasUpdatesOnly
+                ? "Brak potwierdzenia - wycofanie zapory, aktualizacje zostają wyłączone"
+                : "Brak potwierdzenia - pełne wycofanie blokady");
+            return RollbackCore(keepUpdatesBlocked: pending.WasUpdatesOnly);
         }
 
         _log("Brak potwierdzenia - powrót do poprzedniej konfiguracji");
         File.Copy(Paths.PrevConfigFile, Paths.ConfigFile, true);
-        Enforce(Config.Load(Paths.ConfigFile), full: true);
+        var previous = Config.Load(Paths.ConfigFile);
+        Enforce(previous, full: true);
+        ApplyUpdateSetting(previous, restoreIfAllowed: true);
         File.Delete(Paths.PendingFile);
         File.Delete(Paths.PrevConfigFile);
         GuardTask.Delete(GuardTask.RevertName);
@@ -297,26 +378,72 @@ public sealed class LockdownEngine
         return 0;
     }
 
-    private int RollbackCore()
+    private int RollbackCore(bool keepUpdatesBlocked)
     {
-        if (!IsLocked) throw new InvalidOperationException("Brak zapisanego stanu początkowego - blokada nie jest założona.");
+        if (!HasState) throw new InvalidOperationException("Brak zapisanego stanu początkowego - blokada nie jest założona.");
         // Znacznik najpierw: od tej chwili strażnik ponawia wycofanie zamiast zakładać blokadę
-        Files.WriteAtomic(Paths.ModeFile, RollingBackMark);
+        SetMode(keepUpdatesBlocked ? LockMode.RollingBackKeepUpdates : LockMode.RollingBack);
         EnsureRetryTask();
 
-        var errors = SystemState.Restore(_log);
-        if (errors == 0)
+        var errors = SystemState.RestoreNetwork(_log);
+        if (keepUpdatesBlocked)
+        {
+            // Włączone aktualizacje mogły przywrócić oryginalne ustawienia - wyłączamy je ponownie
+            try
+            {
+                SystemState.BlockWindowsUpdate(_log);
+                SystemState.DisableUpdateServices(SystemState.WuServices, _log);
+            }
+            catch (Exception ex) { _log($"BŁĄD: wyłączanie aktualizacji: {ex.Message}"); errors++; }
+        }
+        else errors += SystemState.RestoreUpdates(_log);
+
+        if (errors > 0)
+        {
+            _log($"Wycofanie zakończone z błędami ({errors}) - kopie stanu zostają, próba zostanie ponowiona");
+            return errors;
+        }
+
+        if (keepUpdatesBlocked)
+        {
+            SetMode(LockMode.UpdatesOnly);
+            File.Delete(Paths.PendingFile);
+            GuardTask.Delete(GuardTask.RevertName);
+            File.Delete(Paths.FwBackup);
+        }
+        else
         {
             CleanupTasks();
-            File.Delete(Paths.SnapshotFile);
-            File.Delete(Paths.PrevConfigFile);
-            File.Delete(Paths.LastGoodConfigFile);
-            File.Delete(Paths.WarningsFile);
-            File.Delete(Path.Combine(Paths.InstallDir, "guard.ps1"));
-            _log("Blokada w pełni wycofana");
+            SystemState.DeleteBackups();
         }
-        else _log($"Wycofanie zakończone z błędami ({errors}) - kopie stanu zostają, próba zostanie ponowiona");
-        return errors;
+        File.Delete(Paths.SnapshotFile);
+        File.Delete(Paths.PrevConfigFile);
+        File.Delete(Paths.LastGoodConfigFile);
+        File.Delete(Paths.WarningsFile);
+        File.Delete(Path.Combine(Paths.InstallDir, "guard.ps1"));
+        _log(keepUpdatesBlocked
+            ? "Zapora wycofana, aktualizacje pozostają wyłączone"
+            : "Blokada w pełni wycofana");
+        return 0;
+    }
+
+    /// <summary>Ze stanu "tylko aktualizacje wyłączone" do pełnego oryginału.</summary>
+    private int RestoreUpdatesCore()
+    {
+        if (!HasState) throw new InvalidOperationException("Brak zapisanego stanu początkowego - nie ma czego przywracać.");
+        SetMode(LockMode.RestoringUpdates);
+        EnsureRetryTask();
+
+        var errors = SystemState.RestoreUpdates(_log);
+        if (errors > 0)
+        {
+            _log($"Przywracanie aktualizacji zakończone z błędami ({errors}) - próba zostanie ponowiona");
+            return errors;
+        }
+        CleanupTasks();
+        SystemState.DeleteBackups();
+        _log("Aktualizacje przywrócone");
+        return 0;
     }
 
     private void EnsureRetryTask()

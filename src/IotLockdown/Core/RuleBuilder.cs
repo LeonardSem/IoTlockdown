@@ -68,6 +68,10 @@ public static class RuleBuilder
         if (cfg.Settings.AllowNtp)
             Add(new RuleSpec("IOT NTP", false, Udp, Svchost, RemotePorts: "123"));
 
+        // Otwiera te porty wszystkim usługom w svchost, nie tylko aktualizacjom - dlatego tylko na wyraźny wybór
+        if (!cfg.Settings.BlockUpdates)
+            Add(new RuleSpec("IOT Windows Update", false, Tcp, Svchost, RemotePorts: "80,443"));
+
         if (cfg.Settings.AllowPing)
         {
             Add(new RuleSpec("IOT Ping (wych.)", false, Icmp4, IcmpTypes: "8:*"));

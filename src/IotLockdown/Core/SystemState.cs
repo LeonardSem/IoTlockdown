@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
 namespace IotLockdown.Core;
@@ -36,10 +37,7 @@ public static class SystemState
     /// <summary>Zapisuje stan początkowy. Rzuca wyjątek, zanim cokolwiek w systemie zostanie zmienione.</summary>
     public static void Save(Action<string> log)
     {
-        File.Delete(Paths.FwBackup);
-        var (code, output) = Native.Run("netsh.exe", $"advfirewall export \"{Paths.FwBackup}\"");
-        if (code != 0 || !File.Exists(Paths.FwBackup))
-            throw new InvalidOperationException($"Nie udało się wykonać kopii zapory (kod {code}): {output.Trim()}");
+        ExportFirewall();
 
         var registry = new Dictionary<string, bool>();
         foreach (var key in PolicyKeys)
@@ -48,7 +46,7 @@ public static class SystemState
             registry[key] = k != null;
             if (k == null) continue;
             var file = RegBackupPath(key);
-            (code, output) = Native.Run("reg.exe", $"export \"{key}\" \"{file}\" /y");
+            var (code, output) = Native.Run("reg.exe", $"export \"{key}\" \"{file}\" /y");
             if (code != 0 || !File.Exists(file))
                 throw new InvalidOperationException($"Nie udało się wyeksportować {key} (kod {code}): {output.Trim()}");
         }
@@ -60,12 +58,50 @@ public static class SystemState
             if (k?.GetValue("Start") is int start) services[s] = start;
         }
 
-        var (psCode, psOut) = Native.PowerShell(
-            "Get-NetAdapterBinding -ComponentID ms_tcpip6 | Where-Object Enabled | ForEach-Object Name");
-        if (psCode != 0) throw new InvalidOperationException($"Nie udało się odczytać stanu IPv6: {psOut.Trim()}");
-        var ipv6 = psOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var state = new
+        {
+            Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
+            IPv6Enabled = ReadIPv6(), FwLogPaths = ReadLogPaths(log),
+        };
+        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, Indented));
+        log($"Stan początkowy zapisany w {Paths.InstallDir}");
+    }
 
-        // Import kopii zapory zmienia typ tej wartości z REG_EXPAND_SZ na REG_SZ, więc pamiętamy ją osobno
+    /// <summary>
+    /// Ponowne włączenie blokady, gdy aktualizacje zostały wyłączone po wycofaniu: świeża kopia zapory i IPv6,
+    /// a oryginalne ustawienia aktualizacji w state.json pozostają nietknięte.
+    /// </summary>
+    public static void RefreshNetwork(Action<string> log)
+    {
+        ExportFirewall();
+        var state = JsonNode.Parse(File.ReadAllText(Paths.StateFile))!.AsObject();
+        state["IPv6Enabled"] = JsonSerializer.SerializeToNode(ReadIPv6());
+        state["FwLogPaths"] = JsonSerializer.SerializeToNode(ReadLogPaths(log));
+        Files.WriteAtomic(Paths.StateFile, state.ToJsonString(Indented));
+        log("Zapisano bieżący stan zapory i IPv6");
+    }
+
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    private static void ExportFirewall()
+    {
+        File.Delete(Paths.FwBackup);
+        var (code, output) = Native.Run("netsh.exe", $"advfirewall export \"{Paths.FwBackup}\"");
+        if (code != 0 || !File.Exists(Paths.FwBackup))
+            throw new InvalidOperationException($"Nie udało się wykonać kopii zapory (kod {code}): {output.Trim()}");
+    }
+
+    private static string[] ReadIPv6()
+    {
+        var (code, output) = Native.PowerShell(
+            "Get-NetAdapterBinding -ComponentID ms_tcpip6 | Where-Object Enabled | ForEach-Object Name");
+        if (code != 0) throw new InvalidOperationException($"Nie udało się odczytać stanu IPv6: {output.Trim()}");
+        return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>Import kopii zapory zmienia typ tej wartości z REG_EXPAND_SZ na REG_SZ, więc pamiętamy ją osobno.</summary>
+    private static Dictionary<string, RegText> ReadLogPaths(Action<string> log)
+    {
         var logPaths = new Dictionary<string, RegText>();
         foreach (var profile in FwProfiles)
         {
@@ -73,29 +109,68 @@ public static class SystemState
             if (k?.GetValue("LogFilePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string value)
                 logPaths[profile] = new RegText(value, k.GetValueKind("LogFilePath").ToString());
         }
-
         log("Dziennik zapory - zapamiętane typy LogFilePath: " +
             (logPaths.Count == 0 ? "brak danych" : string.Join(", ", logPaths.Select(p => $"{p.Key}={p.Value.Kind}"))));
-
-        var state = new
-        {
-            Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
-            IPv6Enabled = ipv6, FwLogPaths = logPaths,
-        };
-        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
-        log($"Stan początkowy zapisany w {Paths.InstallDir}");
+        return logPaths;
     }
 
-    /// <summary>Przywraca stan początkowy; zwraca liczbę błędów. Przy 0 błędów usuwa pliki kopii.</summary>
-    public static int Restore(Action<string> log)
+    private static JsonDocument ReadState() => JsonDocument.Parse(File.ReadAllText(Paths.StateFile));
+
+    /// <summary>Usuwa kopie stanu - dopiero gdy nie ma już czego przywracać.</summary>
+    public static void DeleteBackups()
     {
-        using var doc = JsonDocument.Parse(File.ReadAllText(Paths.StateFile));
+        File.Delete(Paths.StateFile);
+        File.Delete(Paths.FwBackup);
+        foreach (var key in PolicyKeys) File.Delete(RegBackupPath(key));
+    }
+
+    /// <summary>Przywraca zaporę i IPv6; zwraca liczbę błędów.</summary>
+    public static int RestoreNetwork(Action<string> log)
+    {
+        using var doc = ReadState();
         var root = doc.RootElement;
         var errors = 0;
 
         var (code, output) = Native.Run("netsh.exe", $"advfirewall import \"{Paths.FwBackup}\"");
         if (code == 0) log("Zapora przywrócona z kopii");
         else { log($"BŁĄD: import zapory (kod {code}): {output.Trim()}"); errors++; }
+
+        // PowerShell 5.1 zapisuje jednoelementową listę jako tablicę, ale dopuszczamy też sam tekst
+        var names = new List<string>();
+        if (root.TryGetProperty("IPv6Enabled", out var v6))
+        {
+            if (v6.ValueKind == JsonValueKind.Array) names.AddRange(v6.EnumerateArray().Select(e => e.GetString() ?? ""));
+            else if (v6.ValueKind == JsonValueKind.String) names.Add(v6.GetString() ?? "");
+        }
+        // Wersja 1.0.0 zapisywała w tej liście także komunikaty CLIXML PowerShella - to nie są nazwy kart
+        var saved = names.Where(n => n.Length > 0 && !n.StartsWith("#<") && !n.StartsWith("<Objs")).ToList();
+
+        var (listCode, listOut) = Native.PowerShell("Get-NetAdapterBinding -ComponentID ms_tcpip6 | ForEach-Object Name");
+        // Gdy listy kart nie da się odczytać, próbujemy wszystkich zapisanych
+        var present = listCode == 0
+            ? listOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : saved.ToArray();
+        var missing = MissingAdapters(saved, present);
+        foreach (var name in missing)
+            log($"Ostrzeżenie: brak karty '{name}' - IPv6 na niej nie zostało przywrócone");
+
+        foreach (var name in saved.Except(missing))
+        {
+            var (c, o) = Native.PowerShell($"Enable-NetAdapterBinding -Name '{name.Replace("'", "''")}' -ComponentID ms_tcpip6");
+            if (c != 0) { log($"BŁĄD: IPv6 na '{name}': {o.Trim()}"); errors++; }
+        }
+        log("IPv6 przywrócone");
+        // Na końcu, żeby żaden wcześniejszy krok nie nadpisał przywróconej wartości
+        RestoreLogPaths(root, log);
+        return errors;
+    }
+
+    /// <summary>Przywraca zasady i usługi aktualizacji sprzed blokady; zwraca liczbę błędów.</summary>
+    public static int RestoreUpdates(Action<string> log)
+    {
+        using var doc = ReadState();
+        var root = doc.RootElement;
+        var errors = 0;
 
         if (root.TryGetProperty("Registry", out var reg))
             foreach (var p in reg.EnumerateObject())
@@ -105,7 +180,7 @@ public static class SystemState
                     Registry.LocalMachine.DeleteSubKeyTree(SubKey(p.Name), false);
                     if (p.Value.ValueKind == JsonValueKind.True)
                     {
-                        (code, output) = Native.Run("reg.exe", $"import \"{RegBackupPath(p.Name)}\"");
+                        var (code, _) = Native.Run("reg.exe", $"import \"{RegBackupPath(p.Name)}\"");
                         if (code != 0) throw new InvalidOperationException($"reg import zwrócił kod {code}");
                     }
                     log($"Rejestr przywrócony: {p.Name}");
@@ -132,39 +207,6 @@ public static class SystemState
                 catch (Exception ex) { log($"BŁĄD: usługa {p.Name}: {ex.Message}"); errors++; }
             }
 
-        // PowerShell 5.1 zapisuje jednoelementową listę jako tablicę, ale dopuszczamy też sam tekst
-        var names = new List<string>();
-        if (root.TryGetProperty("IPv6Enabled", out var v6))
-        {
-            if (v6.ValueKind == JsonValueKind.Array) names.AddRange(v6.EnumerateArray().Select(e => e.GetString() ?? ""));
-            else if (v6.ValueKind == JsonValueKind.String) names.Add(v6.GetString() ?? "");
-        }
-        // Wersja 1.0.0 zapisywała w tej liście także komunikaty CLIXML PowerShella - to nie są nazwy kart
-        var saved = names.Where(n => n.Length > 0 && !n.StartsWith("#<") && !n.StartsWith("<Objs")).ToList();
-
-        var (listCode, listOut) = Native.PowerShell("Get-NetAdapterBinding -ComponentID ms_tcpip6 | ForEach-Object Name");
-        // Gdy listy kart nie da się odczytać, próbujemy wszystkich zapisanych
-        var present = listCode == 0
-            ? listOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : saved.ToArray();
-        foreach (var name in MissingAdapters(saved, present))
-            log($"Ostrzeżenie: brak karty '{name}' - IPv6 na niej nie zostało przywrócone");
-
-        foreach (var name in saved.Except(MissingAdapters(saved, present)))
-        {
-            var (c, o) = Native.PowerShell($"Enable-NetAdapterBinding -Name '{name.Replace("'", "''")}' -ComponentID ms_tcpip6");
-            if (c != 0) { log($"BŁĄD: IPv6 na '{name}': {o.Trim()}"); errors++; }
-        }
-        log("IPv6 przywrócone");
-        // Na końcu, żeby żaden wcześniejszy krok nie nadpisał przywróconej wartości
-        RestoreLogPaths(root, log);
-
-        if (errors == 0)
-        {
-            File.Delete(Paths.StateFile);
-            File.Delete(Paths.FwBackup);
-            foreach (var key in PolicyKeys) File.Delete(RegBackupPath(key));
-        }
         return errors;
     }
 

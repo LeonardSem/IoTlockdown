@@ -58,6 +58,8 @@ public class WindowTests
             Realize(new PasswordDialog(setting: true));
             Realize(new PasswordDialog(setting: false));
             Realize(new ConfirmCountdownDialog(dnsConfigured: true));
+            Realize(new UpdateChoiceDialog(blockUpdates: true, firstTime: true));
+            Realize(new RollbackDialog());
             // BlockedForm uruchamia monitor dopiero w zdarzeniu Load, którego tu nie wywołujemy
             Realize(new BlockedForm(_ => { }, _ => { }));
         });

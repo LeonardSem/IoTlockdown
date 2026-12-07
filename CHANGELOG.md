@@ -3,6 +3,9 @@
 ## 1.1.0 (w przygotowaniu)
 
 ### Dodane
+- Przy włączaniu i stosowaniu zmian wybór: Windows Update wyłączone albo dozwolone (svchost, TCP 80/443).
+- Przy wycofywaniu wybór: przywrócić wszystko albo zostawić aktualizacje wyłączone i pilnowane przez strażnika;
+  przycisk „Przywróć aktualizacje”.
 - Ostrzeżenie w oknie i logu, gdy zasady grupy lub zapora innej firmy osłabiają blokadę.
 
 ### Zmienione
