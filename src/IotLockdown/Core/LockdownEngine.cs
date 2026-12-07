@@ -115,7 +115,9 @@ public sealed class LockdownEngine
     {
         if (Mode != LockMode.Off) throw new InvalidOperationException("Najpierw wycofaj to, co jest już założone.");
         Directory.CreateDirectory(Paths.InstallDir);
-        InstallExe();
+        // Starsza kopia strażnika uznałaby zapisany stan za pełną blokadę i ją założyła
+        if (!InstallExe())
+            throw new InvalidOperationException("Nie można zaktualizować kopii programu w Program Files. Spróbuj ponownie za chwilę.");
         File.Delete(Paths.PendingFile);
         // Znacznik przed kopią stanu: sama kopia bez znacznika oznaczałaby pełną blokadę
         SetMode(LockMode.UpdatesOnly);
