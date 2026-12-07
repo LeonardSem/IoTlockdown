@@ -8,6 +8,7 @@
 ### Zmienione
 - Strażnik przywraca także zasady Windows Update w rejestrze, wyłączone IPv6 i usługę `WaaSMedicSvc`.
 - Błąd jednego kroku strażnika nie zatrzymuje pozostałych.
+- Strażnik zapisuje w logu, że zapora była wyłączona lub nie blokowała, zanim ją przywróci.
 - Konfiguracja jest zapisywana atomowo; uszkodzoną zastępuje ostatnia dobra kopia.
 
 ### Naprawione

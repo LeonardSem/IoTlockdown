@@ -97,11 +97,22 @@ public sealed class LockdownEngine
     {
         Config? cfg = null;
         Step("konfiguracja", () => cfg = LoadForGuard());
+        // Odczyt przed naprawą - inaczej w logu nie byłoby śladu, że zapora była osłabiona
+        Step("stan profili zapory", LogWeakProfiles);
         Enforce(cfg, full: false, tolerant: true);
         Step("zasady Windows Update", () => SystemState.BlockWindowsUpdate(_log));
         Step("usługi aktualizacji", () => SystemState.DisableUpdateServices(SystemState.WuServices, _log));
         Step("IPv6", () => SystemState.DisableIPv6(_log));
         Step("zasady grupy i inne zapory", CheckExternal);
+    }
+
+    private void LogWeakProfiles()
+    {
+        // Profil trzymany zasadami grupy ma już ostrzeżenie - nie powtarzamy go przy każdym przebiegu
+        var known = File.Exists(Paths.WarningsFile) ? File.ReadAllText(Paths.WarningsFile) : "";
+        foreach (var (name, state) in ExternalPolicy.ReadWeakProfiles())
+            if (!known.Contains(ExternalPolicy.ProfileWarningPrefix(name)))
+                _log($"Zapora była osłabiona, przywracam - profil {name} ({state})");
     }
 
     private void Step(string name, Action action)

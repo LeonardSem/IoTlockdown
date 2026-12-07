@@ -50,6 +50,16 @@ public class GuardTests
     }
 
     [Fact]
+    public void Only_weakened_profiles_are_listed_for_the_log()
+    {
+        var weak = ExternalPolicy.WeakProfiles("PROFILE|Domain|True|Block|Block\r\nPROFILE|Public|False|Block|Block\r\n");
+
+        var profile = Assert.Single(weak);
+        Assert.Equal("Public", profile.Name);
+        Assert.Contains("włączony: False", profile.State);
+    }
+
+    [Fact]
     public void Update_policies_use_only_types_the_registry_writer_handles() =>
         Assert.All(SystemState.UpdatePolicies, p => Assert.True(p.Value is int or string));
 }
