@@ -74,6 +74,9 @@ public static class SystemState
                 logPaths[profile] = new RegText(value, k.GetValueKind("LogFilePath").ToString());
         }
 
+        log("Dziennik zapory - zapamiętane typy LogFilePath: " +
+            (logPaths.Count == 0 ? "brak danych" : string.Join(", ", logPaths.Select(p => $"{p.Key}={p.Value.Kind}"))));
+
         var state = new
         {
             Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
@@ -93,7 +96,6 @@ public static class SystemState
         var (code, output) = Native.Run("netsh.exe", $"advfirewall import \"{Paths.FwBackup}\"");
         if (code == 0) log("Zapora przywrócona z kopii");
         else { log($"BŁĄD: import zapory (kod {code}): {output.Trim()}"); errors++; }
-        RestoreLogPaths(root, log);
 
         if (root.TryGetProperty("Registry", out var reg))
             foreach (var p in reg.EnumerateObject())
@@ -154,6 +156,8 @@ public static class SystemState
             if (c != 0) { log($"BŁĄD: IPv6 na '{name}': {o.Trim()}"); errors++; }
         }
         log("IPv6 przywrócone");
+        // Na końcu, żeby żaden wcześniejszy krok nie nadpisał przywróconej wartości
+        RestoreLogPaths(root, log);
 
         if (errors == 0)
         {
@@ -175,7 +179,11 @@ public static class SystemState
     private static void RestoreLogPaths(JsonElement root, Action<string> log)
     {
         // Blokada założona wcześniejszą wersją nie ma tych danych
-        if (!root.TryGetProperty("FwLogPaths", out var paths)) return;
+        if (!root.TryGetProperty("FwLogPaths", out var paths))
+        {
+            log("Dziennik zapory: kopia stanu nie zawiera LogFilePath");
+            return;
+        }
         foreach (var p in paths.EnumerateObject())
         {
             try
@@ -183,7 +191,13 @@ public static class SystemState
                 var value = p.Value.GetProperty("Value").GetString()!;
                 var kind = Enum.Parse<RegistryValueKind>(p.Value.GetProperty("Kind").GetString()!);
                 using var k = Registry.LocalMachine.OpenSubKey(FwLogKey(p.Name), true);
-                k?.SetValue("LogFilePath", value, kind);
+                if (k == null)
+                {
+                    log($"Ostrzeżenie: dziennik zapory ({p.Name}): brak klucza rejestru");
+                    continue;
+                }
+                k.SetValue("LogFilePath", value, kind);
+                log($"Dziennik zapory ({p.Name}): zapisano {kind}, odczyt po zapisie: {k.GetValueKind("LogFilePath")}");
             }
             catch (Exception ex) { log($"Ostrzeżenie: ścieżka dziennika zapory ({p.Name}): {ex.Message}"); }
         }

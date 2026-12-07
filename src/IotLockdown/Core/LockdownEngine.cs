@@ -68,6 +68,7 @@ public sealed class LockdownEngine
     {
         // Instancja, która czekała na koniec stosowania, nie może cofnąć zmian przed nowym terminem
         if (IsLocked && IsPending && !IsDue(DateTime.Now, ReadPending().Deadline)) return 0;
+        if (IsPending) _log("Minął termin potwierdzenia - powrót z zadania harmonogramu");
         return RevertPendingCore();
     });
 
