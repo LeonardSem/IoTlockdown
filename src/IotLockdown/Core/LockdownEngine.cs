@@ -415,6 +415,15 @@ public sealed class LockdownEngine
     private int RollbackCore(bool keepUpdatesBlocked)
     {
         if (!HasState) throw new InvalidOperationException("Brak zapisanego stanu początkowego - blokada nie jest założona.");
+        // Strażnik uruchamia kopię z Program Files. Kopia z wersji 1.0 nie zna znaczników trybu
+        // i po wycofaniu samej zapory założyłaby blokadę od nowa.
+        var currentCopy = false;
+        try { currentCopy = InstallExe(); }
+        catch (Exception ex) { _log($"Ostrzeżenie: nie udało się zaktualizować kopii programu: {ex.Message}"); }
+        if (!currentCopy && keepUpdatesBlocked)
+            throw new InvalidOperationException("Nie można zaktualizować kopii programu w Program Files. " +
+                                                "Nic nie zostało zmienione - spróbuj ponownie za chwilę.");
+
         // Znacznik najpierw: od tej chwili strażnik ponawia wycofanie zamiast zakładać blokadę
         SetMode(keepUpdatesBlocked ? LockMode.RollingBackKeepUpdates : LockMode.RollingBack);
         EnsureRetryTask();
@@ -498,18 +507,19 @@ public sealed class LockdownEngine
     }
 
     /// <summary>Strażnik i zadanie powrotu uruchamiają kopię z Program Files, niezależną od miejsca, z którego otwarto okno.</summary>
-    private void InstallExe()
+    /// <returns>false = w Program Files została starsza kopia, bo nie dało się jej nadpisać.</returns>
+    private bool InstallExe()
     {
         var source = Environment.ProcessPath;
-        if (source == null || string.Equals(Path.GetFullPath(source), Paths.InstalledExe, StringComparison.OrdinalIgnoreCase)) return;
+        if (source == null || string.Equals(Path.GetFullPath(source), Paths.InstalledExe, StringComparison.OrdinalIgnoreCase)) return true;
         for (var attempt = 1; ; attempt++)
         {
-            try { File.Copy(source, Paths.InstalledExe, true); return; }
+            try { File.Copy(source, Paths.InstalledExe, true); return true; }
             catch (IOException) when (attempt < 5) { Thread.Sleep(1000); }
             catch (IOException ex) when (File.Exists(Paths.InstalledExe))
             {
                 _log($"Ostrzeżenie: nie udało się zaktualizować kopii programu ({ex.Message}) - używana jest poprzednia");
-                return;
+                return false;
             }
         }
     }
