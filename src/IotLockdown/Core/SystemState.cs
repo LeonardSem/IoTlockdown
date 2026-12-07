@@ -39,10 +39,32 @@ public static class SystemState
     {
         ExportFirewall();
 
+        var (registry, services) = BackupUpdates();
+
+        var state = new
+        {
+            Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
+            IPv6Enabled = ReadIPv6(), FwLogPaths = ReadLogPaths(log),
+        };
+        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, Indented));
+        log($"Stan początkowy zapisany w {Paths.InstallDir}");
+    }
+
+    /// <summary>Kopia samych ustawień aktualizacji - gdy wyłączamy je bez zakładania blokady.</summary>
+    public static void SaveUpdatesOnly(Action<string> log)
+    {
+        var (registry, services) = BackupUpdates();
+        var state = new { Created = DateTime.Now.ToString("s"), Registry = registry, Services = services };
+        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, Indented));
+        log($"Ustawienia aktualizacji zapisane w {Paths.InstallDir}");
+    }
+
+    private static (Dictionary<string, bool> Registry, Dictionary<string, int> Services) BackupUpdates()
+    {
         var registry = new Dictionary<string, bool>();
         foreach (var key in PolicyKeys)
         {
-            using var k = Registry.LocalMachine.OpenSubKey(SubKey(key));
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(SubKey(key));
             registry[key] = k != null;
             if (k == null) continue;
             var file = RegBackupPath(key);
@@ -54,17 +76,10 @@ public static class SystemState
         var services = new Dictionary<string, int>();
         foreach (var s in WuServices)
         {
-            using var k = Registry.LocalMachine.OpenSubKey(ServiceKey(s));
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(ServiceKey(s));
             if (k?.GetValue("Start") is int start) services[s] = start;
         }
-
-        var state = new
-        {
-            Created = DateTime.Now.ToString("s"), Registry = registry, Services = services,
-            IPv6Enabled = ReadIPv6(), FwLogPaths = ReadLogPaths(log),
-        };
-        Files.WriteAtomic(Paths.StateFile, JsonSerializer.Serialize(state, Indented));
-        log($"Stan początkowy zapisany w {Paths.InstallDir}");
+        return (registry, services);
     }
 
     /// <summary>

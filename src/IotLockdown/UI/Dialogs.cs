@@ -65,7 +65,7 @@ internal sealed class ProgramRuleDialog : Form
         using var dialog = new OpenFileDialog
         {
             Title = "Wybierz programy",
-            Filter = "Programy (*.exe)|*.exe|Wszystkie pliki (*.*)|*.*",
+            Filter = "Programy (*.exe)|*.exe",
             Multiselect = true,
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -79,7 +79,7 @@ internal sealed class ProgramRuleDialog : Form
         try
         {
             var description = FileVersionInfo.GetVersionInfo(path).FileDescription;
-            if (!string.IsNullOrWhiteSpace(description)) return description.Trim();
+            if (!string.IsNullOrWhiteSpace(description)) return description.Trim().Replace('|', '-');
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         return Path.GetFileNameWithoutExtension(path);
@@ -91,6 +91,9 @@ internal sealed class ProgramRuleDialog : Form
         if (paths.Length == 0) { Ui.Error(this, "Wskaż plik programu."); return; }
         var missing = paths.FirstOrDefault(p => !File.Exists(p));
         if (missing != null) { Ui.Error(this, $"Plik nie istnieje:\n{missing}"); return; }
+        foreach (var path in paths)
+            if (InputCheck.ProgramError(path) is { } error) { Ui.Error(this, $"{path}\n\n{error}"); return; }
+        if (paths.Length == 1 && InputCheck.NameError(_name.Text) is { } nameError) { Ui.Error(this, nameError); return; }
         if (paths.Length == 1 && _name.Text.Trim().Length == 0) _name.Text = DefaultName(paths[0]);
         if (_address.Checked && !InputCheck.Addresses(_addresses.Text))
         {
@@ -151,12 +154,16 @@ internal sealed class AddressRuleDialog : Form
     private void OnOk(object? sender, EventArgs e)
     {
         if (_name.Text.Trim().Length == 0) { Ui.Error(this, "Podaj nazwę reguły."); return; }
+        if (InputCheck.NameError(_name.Text) is { } nameError) { Ui.Error(this, nameError); return; }
         if (!InputCheck.Addresses(_address.Text))
         {
             Ui.Error(this, "Podaj poprawny adres IP, np. 192.168.1.103 albo 192.168.1.0/24");
             return;
         }
         if (!InputCheck.Ports(_ports.Text)) { Ui.Error(this, "Niepoprawne porty. Przykłady: 4352   80,443   7000-7010"); return; }
+        if (InputCheck.OpensWebToInternet(_address.Text, _ports.Text, (RuleProto)_proto.SelectedIndex) && !Ui.Ask(this,
+                "Ta reguła otwiera porty 80/443 do adresu w internecie dla WSZYSTKICH programów i usług, " +
+                "także aktualizacji Windows.\n\nZapisać mimo to?")) return;
 
         Result = new AddressRule
         {

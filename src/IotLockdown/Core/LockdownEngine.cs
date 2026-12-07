@@ -110,6 +110,40 @@ public sealed class LockdownEngine
             ? RestoreUpdatesCore()
             : RollbackCore(keepUpdatesBlocked));
 
+    /// <summary>Wyłącza same aktualizacje, bez zmian w zaporze i IPv6. Potwierdzenie nie jest potrzebne.</summary>
+    public void DisableUpdatesOnly() => Exclusive(() =>
+    {
+        if (Mode != LockMode.Off) throw new InvalidOperationException("Najpierw wycofaj to, co jest już założone.");
+        Directory.CreateDirectory(Paths.InstallDir);
+        InstallExe();
+        File.Delete(Paths.PendingFile);
+        // Znacznik przed kopią stanu: sama kopia bez znacznika oznaczałaby pełną blokadę
+        SetMode(LockMode.UpdatesOnly);
+        try
+        {
+            SystemState.SaveUpdatesOnly(_log);
+        }
+        catch
+        {
+            File.Delete(Paths.StateFile);
+            File.Delete(Paths.ModeFile);
+            throw;
+        }
+        try
+        {
+            SystemState.BlockWindowsUpdate(_log);
+            SystemState.DisableUpdateServices(SystemState.WuServices, _log);
+            GuardTask.CreateGuard();
+        }
+        catch
+        {
+            RestoreUpdatesCore();
+            throw;
+        }
+        _log("Aktualizacje wyłączone (zapora bez zmian)");
+        return 0;
+    });
+
     public void Guard() => Exclusive(() =>
     {
         switch (Mode)

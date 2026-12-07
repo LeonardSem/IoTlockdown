@@ -43,8 +43,10 @@ public static class RuleBuilder
 
         void Add(RuleSpec spec)
         {
-            var name = spec.Name;
-            for (var i = 2; !used.Add(name); i++) name = $"{spec.Name} #{i}";
+            // Znak | w nazwie (np. z opisu pliku) wywróciłby tworzenie reguły
+            var baseName = spec.Name.Replace('|', '-');
+            var name = baseName;
+            for (var i = 2; !used.Add(name); i++) name = $"{baseName} #{i}";
             rules.Add(spec with { Name = name });
         }
 
@@ -78,7 +80,8 @@ public static class RuleBuilder
             Add(new RuleSpec("IOT Ping (przych.)", true, Icmp4, RemoteAddresses: "LocalSubnet", IcmpTypes: "8:*"));
         }
 
-        foreach (var p in cfg.Programs.Where(p => p.Enabled))
+        // Wpisy niedozwolone (np. svchost z konfiguracji wersji 1.0) są pomijane
+        foreach (var p in cfg.Programs.Where(p => p.Enabled && InputCheck.ProgramError(p.Path) == null))
         {
             var addr = p.Scope switch
             {

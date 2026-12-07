@@ -117,18 +117,74 @@ public static class InputCheck
             if (p.Contains('/'))
             {
                 var s = p.Split('/');
-                if (s.Length != 2 || !IPAddress.TryParse(s[0], out var ip)) return false;
+                if (s.Length != 2 || !TryIp(s[0], out var ip)) return false;
                 var max = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
                 if (!int.TryParse(s[1], out var prefix) || prefix < 0 || prefix > max) return false;
             }
             else if (p.Contains('-'))
             {
                 var s = p.Split('-');
-                if (s.Length != 2 || !IPAddress.TryParse(s[0].Trim(), out _) || !IPAddress.TryParse(s[1].Trim(), out _)) return false;
+                if (s.Length != 2 || !TryIp(s[0], out var from) || !TryIp(s[1], out var to)) return false;
+                if (from.AddressFamily != to.AddressFamily
+                    || from.GetAddressBytes().AsSpan().SequenceCompareTo(to.GetAddressBytes()) > 0) return false;
             }
-            else if (!IPAddress.TryParse(p, out _)) return false;
+            else if (!TryIp(p, out _)) return false;
         }
         return true;
+    }
+
+    /// <summary>IPv4 tylko w pełnym zapisie: IPAddress.TryParse uznałby też "192.168.1" za 192.168.0.1.</summary>
+    private static bool TryIp(string text, out IPAddress ip)
+    {
+        var t = text.Trim();
+        ip = IPAddress.None;
+        if (!t.Contains(':'))
+        {
+            var parts = t.Split('.');
+            if (parts.Length != 4 || !parts.All(x => byte.TryParse(x, out _))) return false;
+        }
+        if (!IPAddress.TryParse(t, out var parsed)) return false;
+        ip = parsed;
+        return true;
+    }
+
+    /// <summary>null = nazwa jest dobra. Zapora Windows odrzuca znak | i nazwę "all".</summary>
+    public static string? NameError(string name) =>
+        name.Contains('|') ? "Nazwa nie może zawierać znaku |."
+        : name.Trim().Equals("all", StringComparison.OrdinalIgnoreCase) ? "Nazwa \"all\" jest zastrzeżona przez zaporę."
+        : null;
+
+    /// <summary>null = plik można dodać do białej listy.</summary>
+    public static string? ProgramError(string path)
+    {
+        if (!path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return "Dozwolone są tylko pliki .exe. Zapora nie potrafi przypisać reguły do skryptu ani skrótu - " +
+                   "dodaj programy, które ten plik uruchamia.";
+        if (IsSvchost(path))
+            return "svchost.exe uruchamia wiele usług Windows, w tym aktualizacje - nie można go dodać do białej listy. " +
+                   "Aktualizacje włącza się wyborem przy \"Zastosuj\".";
+        return null;
+    }
+
+    public static bool IsSvchost(string path)
+    {
+        var full = System.IO.Path.GetFullPath(path);
+        return new[] { Environment.SpecialFolder.System, Environment.SpecialFolder.SystemX86 }
+            .Select(f => System.IO.Path.Combine(Environment.GetFolderPath(f), "svchost.exe"))
+            .Any(s => s.Equals(full, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Czy reguła adresu (dla wszystkich programów) otwiera strony WWW poza siecią lokalną.</summary>
+    public static bool OpensWebToInternet(string addresses, string ports, RuleProto protocol)
+    {
+        if (protocol == RuleProto.Udp) return false;
+        var web = string.IsNullOrWhiteSpace(ports) || Normalize(ports).Split(',').Any(part =>
+        {
+            var range = part.Split('-');
+            return int.TryParse(range[0], out var from) && int.TryParse(range[^1], out var to)
+                   && ((from <= 80 && 80 <= to) || (from <= 443 && 443 <= to));
+        });
+        return web && Normalize(addresses).Split(',').Any(a => !IotLockdown.Core.NetworkInfo.IsLan(a.Split('/', '-')[0]));
     }
 
     public static string Normalize(string? list) =>

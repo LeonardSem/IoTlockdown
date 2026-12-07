@@ -115,6 +115,11 @@ internal sealed class BlockedForm : Form
     {
         if (_list.SelectedItems.Count == 0) { Ui.Info(this, "Zaznacz wiersz na liście."); return; }
         var entry = (BlockedEntry)_list.SelectedItems[0].Tag!;
+        if (entry.HasProgramFile && InputCheck.IsSvchost(entry.Program))
+        {
+            Ui.Error(this, InputCheck.ProgramError(entry.Program)!);
+            return;
+        }
         var proto = entry.Protocol switch { 6 => RuleProto.Tcp, 17 => RuleProto.Udp, _ => RuleProto.Both };
         var port = int.TryParse(entry.Port, out var n) && n > 0 && entry.Protocol is 6 or 17 ? entry.Port : "";
 

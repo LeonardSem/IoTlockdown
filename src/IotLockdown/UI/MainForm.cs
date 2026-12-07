@@ -12,7 +12,7 @@ internal sealed class MainForm : Form
     private BlockedForm? _blocked;
 
     private readonly Label _status = new() { AutoSize = true, Margin = new Padding(6, 8, 18, 3), Font = new Font(SystemFonts.MessageBoxFont!.FontFamily, 12, FontStyle.Bold) };
-    private readonly Button _apply, _rollback, _edit, _remove;
+    private readonly Button _apply, _rollback, _updates, _edit, _remove;
     private readonly ListView _list = new()
     {
         Dock = DockStyle.Fill,
@@ -41,10 +41,11 @@ internal sealed class MainForm : Form
 
         _apply = Ui.Btn("Zastosuj zmiany", OnApply);
         _rollback = Ui.Btn("Wycofaj blokadę", OnRollback);
+        _updates = Ui.Btn("Wyłącz tylko aktualizacje", OnUpdates);
         _edit = Ui.Btn("Edytuj", OnEdit);
         _remove = Ui.Btn("Usuń", OnRemove);
 
-        var top = Ui.Row(_status, _apply, _rollback, Ui.Btn("Ustawienia", OnSettings));
+        var top = Ui.Row(_status, _apply, _rollback, _updates, Ui.Btn("Ustawienia", OnSettings));
         top.Dock = DockStyle.Top;
         top.Padding = new Padding(6);
         var bottom = Ui.Row(Ui.Btn("Dodaj program", OnAddProgram), Ui.Btn("Dodaj adres", OnAddAddress), _edit, _remove,
@@ -105,7 +106,12 @@ internal sealed class MainForm : Form
             else if (p.Scope != RuleScope.Internet && p.Protocol != RuleProto.Both) scope += $", {Ui.ProtoName(p.Protocol)}";
             if (p.Inbound) scope += ", + przychodzące";
             var item = AddRow("Program", p.Name, p.Path, scope, p, p.Enabled);
-            if (!File.Exists(p.Path))
+            if (InputCheck.ProgramError(p.Path) != null)
+            {
+                item.ForeColor = Color.Firebrick;
+                item.SubItems[2].Text = p.Path + "  (niedozwolony - pomijany)";
+            }
+            else if (!File.Exists(p.Path))
             {
                 item.ForeColor = Color.Firebrick;
                 item.SubItems[2].Text = p.Path + "  (plik nie istnieje)";
@@ -163,8 +169,11 @@ internal sealed class MainForm : Form
             : locked ? "Blokada: WŁĄCZONA" : "Blokada: WYŁĄCZONA";
         _status.ForeColor = unfinished || updatesOnly ? Color.DarkOrange : locked ? Color.ForestGreen : Color.Firebrick;
         _apply.Text = mode == LockMode.Locked ? "Zastosuj zmiany" : "Włącz blokadę";
-        _rollback.Text = mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates ? "Przywróć aktualizacje" : "Wycofaj blokadę";
-        _rollback.Enabled = mode != LockMode.Off;
+        _rollback.Enabled = locked;
+        // Przy włączonej blokadzie o aktualizacjach decyduje wybór przy "Zastosuj"
+        var restoreUpdates = mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates;
+        _updates.Text = restoreUpdates ? "Przywróć aktualizacje" : "Wyłącz tylko aktualizacje";
+        _updates.Enabled = restoreUpdates || mode == LockMode.Off;
 
         var warnings = locked && File.Exists(Paths.WarningsFile) ? File.ReadAllText(Paths.WarningsFile).Trim() : "";
         _warnings.Text = warnings.Length > 0 ? "UWAGA: " + warnings : "";
@@ -268,6 +277,10 @@ internal sealed class MainForm : Form
             Ui.Error(this, "Te pliki nie istnieją - popraw ścieżki albo odznacz wpisy:\n\n" + string.Join("\n", missing));
             return;
         }
+        var forbidden = _cfg.Programs.Where(p => p.Enabled && InputCheck.ProgramError(p.Path) != null)
+            .Select(p => p.Path).ToList();
+        if (forbidden.Count > 0 && !Ui.Ask(this, "Te wpisy są niedozwolone i nie dostaną reguł:\n\n" +
+                                                 string.Join("\n", forbidden) + "\n\nKontynuować?")) return;
         _net = NetworkInfo.Read();
         if (_net.DnsServers.Count == 0 && !Ui.Ask(this,
                 "Nie wykryto serwera DNS na aktywnej karcie sieciowej. Programy nie będą mogły rozwiązywać nazw " +
@@ -339,31 +352,48 @@ internal sealed class MainForm : Form
 
     private async void OnRollback(object? sender, EventArgs e)
     {
-        var onlyUpdates = LockdownEngine.Mode is LockMode.UpdatesOnly or LockMode.RestoringUpdates;
-        var keepBlocked = false;
-        if (onlyUpdates)
+        bool keepBlocked;
+        using (var dialog = new RollbackDialog())
         {
-            if (!Ui.Ask(this, "Przywrócić ustawienia Windows Update sprzed blokady?\n\nSystem znów będzie mógł się aktualizować.")) return;
-        }
-        else
-        {
-            using var dialog = new RollbackDialog();
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
             keepBlocked = dialog.KeepUpdatesBlocked;
         }
+        await RunOperation(engine => engine.Rollback(keepBlocked), keepBlocked
+            ? "Zapora przywrócona. Aktualizacje pozostają wyłączone. Uruchom ponownie komputer."
+            : "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
+    }
+
+    private async void OnUpdates(object? sender, EventArgs e)
+    {
+        if (LockdownEngine.Mode == LockMode.Off)
+        {
+            if (!Ui.Ask(this, "Wyłączyć Windows Update bez włączania blokady?\n\nZapora i sieć pozostaną bez zmian, " +
+                              "a strażnik będzie pilnował, żeby aktualizacje nie wróciły.")) return;
+            await RunOperation(engine => { engine.DisableUpdatesOnly(); return 0; },
+                "Aktualizacje wyłączone. Przywrócisz je przyciskiem \"Przywróć aktualizacje\".");
+        }
+        else
+        {
+            if (!Ui.Ask(this, "Przywrócić ustawienia Windows Update sprzed wyłączenia?\n\nSystem znów będzie mógł się aktualizować.")) return;
+            await RunOperation(engine => engine.Rollback(keepUpdatesBlocked: false),
+                "Ustawienia Windows Update przywrócone. Uruchom ponownie komputer.");
+        }
+    }
+
+    /// <summary>Wykonuje operację w tle i pokazuje wynik; operacja zwraca liczbę błędów.</summary>
+    private async Task RunOperation(Func<LockdownEngine, int> operation, string success)
+    {
         var log = new List<string>();
         var engine = new LockdownEngine(log.Add);
         SetBusy(true);
         try
         {
-            var errors = await Task.Run(() => engine.Rollback(keepBlocked));
+            var errors = await Task.Run(() => operation(engine));
             if (errors > 0)
                 Ui.Error(this, $"Operacja zakończyła się błędami ({errors}). Kopie stanu zostały zachowane, " +
                                $"a program ponowi próbę za maks. {GuardTask.GuardMinutes} min.\n\n" +
                                string.Join("\n", log.TakeLast(15)));
-            else if (onlyUpdates) Ui.Info(this, "Ustawienia Windows Update przywrócone. Uruchom ponownie komputer.");
-            else if (keepBlocked) Ui.Info(this, "Zapora przywrócona. Aktualizacje pozostają wyłączone. Uruchom ponownie komputer.");
-            else Ui.Info(this, "Blokada została w pełni wycofana. Uruchom ponownie komputer.");
+            else Ui.Info(this, success);
         }
         catch (Exception ex)
         {
