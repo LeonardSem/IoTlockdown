@@ -60,6 +60,7 @@ public class WindowTests
             Realize(new ConfirmCountdownDialog(dnsConfigured: true));
             Realize(new UpdateChoiceDialog(blockUpdates: true, firstTime: true));
             Realize(new RollbackDialog());
+            Realize(new ImportDialog(new IotLockdown.Core.ImportPlan(cfg, _ => false)));
             // BlockedForm uruchamia monitor dopiero w zdarzeniu Load, którego tu nie wywołujemy
             Realize(new BlockedForm(_ => { }, _ => { }));
         });

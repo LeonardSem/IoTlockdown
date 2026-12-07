@@ -135,6 +135,16 @@ public static class Password
         return $"pbkdf2${Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
     }
 
+    /// <summary>Czy zapis ma postać tworzoną przez <see cref="Hash"/>.</summary>
+    public static bool IsValidHash(string stored)
+    {
+        var parts = stored.Split('$');
+        if (parts.Length != 4 || parts[0] != "pbkdf2") return false;
+        if (!int.TryParse(parts[1], out var iterations) || iterations < 1 || iterations > 10_000_000) return false;
+        try { return Convert.FromBase64String(parts[2]).Length >= 8 && Convert.FromBase64String(parts[3]).Length >= 16; }
+        catch (FormatException) { return false; }
+    }
+
     public static bool Verify(string password, string? stored)
     {
         var parts = (stored ?? "").Split('$');

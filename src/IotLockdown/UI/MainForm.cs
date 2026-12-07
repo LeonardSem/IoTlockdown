@@ -35,8 +35,8 @@ internal sealed class MainForm : Form
         _appliedJson = cfg.ToJson();
 
         Text = Ui.AppName;
-        ClientSize = new Size(940, 520);
-        MinimumSize = new Size(720, 360);
+        ClientSize = new Size(1060, 540);
+        MinimumSize = new Size(920, 380);
         StartPosition = FormStartPosition.CenterScreen;
 
         _apply = Ui.Btn("Zastosuj zmiany", OnApply);
@@ -52,6 +52,9 @@ internal sealed class MainForm : Form
             Ui.Btn("Pokaż zablokowane połączenia", OnShowBlocked));
         bottom.Dock = DockStyle.Bottom;
         bottom.Padding = new Padding(6);
+        var transfer = Ui.Row(Ui.Btn("Eksportuj ustawienia...", OnExport), Ui.Btn("Importuj ustawienia...", OnImport));
+        transfer.Dock = DockStyle.Bottom;
+        transfer.Padding = new Padding(6, 0, 6, 6);
         var statusBar = new StatusStrip();
         statusBar.Items.Add(_hint);
 
@@ -66,6 +69,7 @@ internal sealed class MainForm : Form
         Controls.Add(_warnings);
         Controls.Add(top);
         Controls.Add(bottom);
+        Controls.Add(transfer);
         Controls.Add(statusBar);
 
         FormClosing += OnClosing;
@@ -265,6 +269,72 @@ internal sealed class MainForm : Form
             p => { _cfg.Programs.Add(p); RefreshList(); },
             a => { _cfg.Addresses.Add(a); RefreshList(); });
         _blocked.Show(this);
+    }
+
+    // ---------- eksport i import ----------
+
+    private const string TransferFilter = "Ustawienia IOT-Lockdown (*.json)|*.json";
+
+    private void OnExport(object? sender, EventArgs e)
+    {
+        var includePassword = _cfg.Settings.PasswordHash != null && Ui.Ask(this,
+            "Dołączyć hasło programu (w postaci skrótu) do pliku?\n\nPo imporcie na innym komputerze będzie obowiązywało to samo hasło.");
+        using var dialog = new SaveFileDialog { Filter = TransferFilter, FileName = $"iot-lockdown-{Environment.MachineName}.json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            File.WriteAllText(dialog.FileName, ConfigTransfer.Export(_cfg, includePassword));
+            Ui.Info(this, "Zapisano listę widoczną w oknie i ustawienia:\n" + dialog.FileName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Ui.Error(this, $"Nie udało się zapisać pliku: {ex.Message}");
+        }
+    }
+
+    private void OnImport(object? sender, EventArgs e)
+    {
+        using var open = new OpenFileDialog { Filter = TransferFilter };
+        if (open.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var imported = ConfigTransfer.Parse(File.ReadAllText(open.FileName), out var errors);
+            if (imported == null)
+            {
+                Ui.Error(this, "Nie zaimportowano niczego:\n\n" + string.Join("\n", errors.Take(10)));
+                return;
+            }
+            var plan = new ImportPlan(imported, File.Exists);
+            using var dialog = new ImportDialog(plan);
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            Replace(plan.Resolve());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            Ui.Error(this, $"Nie udało się zaimportować ustawień: {ex.Message}");
+        }
+    }
+
+    private void Replace(Config imported)
+    {
+        // Hasło zapisuje się od razu (jak w Ustawieniach); brak hasła w pliku nie zmienia obecnego
+        var hash = imported.Settings.PasswordHash;
+        if (hash != null)
+        {
+            LockdownEngine.SavePasswordHash(hash);
+            var applied = Config.FromJson(_appliedJson);
+            applied.Settings.PasswordHash = hash;
+            _appliedJson = applied.ToJson();
+        }
+        imported.Settings.PasswordHash = hash ?? _cfg.Settings.PasswordHash;
+
+        _cfg.Programs.Clear();
+        _cfg.Programs.AddRange(imported.Programs);
+        _cfg.Addresses.Clear();
+        _cfg.Addresses.AddRange(imported.Addresses);
+        _cfg.Settings = imported.Settings;
+        RefreshList();
+        Ui.Info(this, "Ustawienia wczytane. Zacznie obowiązywać w zaporze po \"Włącz blokadę\" lub \"Zastosuj zmiany\".");
     }
 
     // ---------- blokada ----------

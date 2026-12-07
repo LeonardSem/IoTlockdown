@@ -3,6 +3,8 @@
 ## 1.1.0 (w przygotowaniu)
 
 ### Dodane
+- Eksport i import ustawień do pliku; hasło tylko na życzenie. Przy imporcie brakujące programy można
+  wskazać w nowej lokalizacji albo pominąć.
 - Przycisk „Wyłącz tylko aktualizacje” / „Przywróć aktualizacje”, działający bez zmian w zaporze.
 - Przy włączaniu i stosowaniu zmian wybór: Windows Update wyłączone albo dozwolone (svchost, TCP 80/443).
 - Przy wycofywaniu wybór: przywrócić wszystko albo zostawić aktualizacje wyłączone i pilnowane przez strażnika;
